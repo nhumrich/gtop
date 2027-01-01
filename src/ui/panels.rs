@@ -436,6 +436,15 @@ pub fn disks(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
         for (i, d) in list.iter().enumerate() {
             disk_donut(cv, c, &plan, i, d);
         }
+        if !plan.rates {
+            let (read, write) = list.iter().fold((0.0, 0.0), |(r, w), d| (r + d.read, w + d.write));
+            let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
+            let (read, write) = (format::pad_left(&format::rate(read), 9), format::pad_left(&format::rate(write), 9));
+            let sum = [("R ", dim), (&*read, val), ("  W ", dim), (&*write, val)];
+            if c.cols >= 7 + Canvas::segs_width(&sum) {
+                cv.segs_right(c.right(), c.row, &sum);
+            }
+        }
         return;
     }
     let rows = c.rows - 1;
@@ -961,6 +970,20 @@ mod tests {
         }
         let p = donut_plan(card_content(100, 12), &busy(1023.0 * 1024.0)).expect("donuts");
         assert!(p.rates && tgk::TextLayer::width_of(&rates_text(&busy(1023.0 * 1024.0)[0])) < p.col_w);
+    }
+
+    #[test]
+    fn donuts_too_narrow_for_rates_show_the_sum_in_the_title_row() {
+        let theme = Theme::new(None, None);
+        let list: Vec<Disk> = disks_of(3).into_iter().map(|d| Disk { read: 1024.0, write: 2048.0, ..d }).collect();
+        let snap = Snapshot { disks: list, ..demo::snapshot() };
+        let row = |cols: u16| {
+            let mut cv = Canvas::new(cols, 12, (10, 20), &theme);
+            disks(&mut cv, Rect::new(0, 0, cols, 12), &snap);
+            cv.runs.iter().filter(|r| r.row == 1).map(|r| r.text.as_str()).collect::<String>()
+        };
+        assert!(row(56).contains("R 3.00 KiB/s  W 6.00 KiB/s"), "{}", row(56));
+        assert!(!row(100).contains("R "), "each donut shows its own rates");
     }
 
     #[test]
