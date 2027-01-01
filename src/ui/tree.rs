@@ -229,8 +229,8 @@ mod tests {
     fn guides_stay_in_their_column_at_every_depth_including_past_the_cap() {
         // A spine 12 deep. Every spine node has a leaf sibling.
         let mut list = vec![p(1, None)];
-        let mut next = 100;
         for d in 1..12u32 {
+            let next = 99 + d;
             // Alternate which child comes last, so the guide pattern differs from level to level.
             if d % 2 == 0 {
                 list.push(p(next, Some(d)));
@@ -239,7 +239,6 @@ mod tests {
                 list.push(p(d + 1, Some(d)));
                 list.push(p(next, Some(d)));
             }
-            next += 1;
         }
         let rows = run(&list, &HashMap::new());
         let glyphs: Vec<Vec<char>> = rows.iter().map(|r| r.prefix.chars().collect()).collect();
