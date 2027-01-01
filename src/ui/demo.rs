@@ -62,7 +62,7 @@ impl Demo {
             write_rate: mine.then_some(3.1e5 * wobble),
             read_total: mine.then_some(u64::from(pid) * 9_000_000),
             write_total: mine.then_some(u64::from(pid) * 1_100_000),
-            cwd: mine.then(|| "/home/nick/projects/gtop".to_owned()),
+            cwd: mine.then(|| "/home/nick/projects/otop".to_owned()),
             command: p.command.clone(),
         })
     }
@@ -131,7 +131,7 @@ fn base() -> Snapshot {
     let proc_list = [
         ("firefox", "/usr/lib/firefox/firefox -contentproc -isForBrowser", "nick", 3.1),
         ("cargo", "cargo build --release --workspace", "nick", 1.2),
-        ("rustc", "rustc --crate-name gtop --edition=2024 src/main.rs", "nick", 2.4),
+        ("rustc", "rustc --crate-name otop --edition=2024 src/main.rs", "nick", 2.4),
         ("code", "/opt/visual-studio-code/code --type=renderer --enable-crash-reporter", "nick", 1.9),
         ("ghostty", "ghostty", "nick", 0.4),
         ("pipewire", "/usr/bin/pipewire", "nick", 0.1),

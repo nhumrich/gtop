@@ -12,15 +12,15 @@ use ui::theme::{Rgb, Theme};
 /// Rates and per-core load need two samples, so the second one comes early.
 const WARM_UP: Duration = Duration::from_millis(250);
 
-const HELP: &str = "gtop - a clean system monitor for terminals with Kitty graphics
+const HELP: &str = "otop - a clean system monitor for terminals with Kitty graphics
 
-Usage: gtop [options]
+Usage: otop [options]
 
 Options:
   --interval <ms>        sample interval, 250 to 5000 (default 1000)
   --config <file>        read settings from this file
-                         (default: $XDG_CONFIG_HOME/gtop/config.toml
-                          or ~/.config/gtop/config.toml)
+                         (default: $XDG_CONFIG_HOME/otop/config.toml
+                          or ~/.config/otop/config.toml)
   --demo                 use fake data
   --snapshot <file.svg>  write one frame as SVG and exit
   --size <COLSxROWS>     size for --snapshot (default 160x45)
@@ -58,7 +58,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
             "--help" | "-h" => return Ok(Parsed::Exit(HELP.to_owned())),
-            "--version" | "-V" => return Ok(Parsed::Exit(format!("gtop {}", env!("CARGO_PKG_VERSION")))),
+            "--version" | "-V" => return Ok(Parsed::Exit(format!("otop {}", env!("CARGO_PKG_VERSION")))),
             "--demo" => out.demo = true,
             "--details" => out.details = true,
             "--tree" => out.tree = true,
@@ -121,7 +121,7 @@ fn main() -> ExitCode {
     let parsed = match parse_args(&args) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("gtop: {e}\nTry --help.");
+            eprintln!("otop: {e}\nTry --help.");
             return ExitCode::from(2);
         }
     };
@@ -141,7 +141,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("gtop: {e}");
+            eprintln!("otop: {e}");
             ExitCode::FAILURE
         }
     }

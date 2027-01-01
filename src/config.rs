@@ -1,4 +1,4 @@
-//! Optional settings file. gtop reads it and never writes it.
+//! Optional settings file. otop reads it and never writes it.
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,7 @@ pub struct Config {
     pub per_core: bool,
 }
 
-/// `$XDG_CONFIG_HOME/gtop/config.toml`, else `~/.config/gtop/config.toml`.
+/// `$XDG_CONFIG_HOME/otop/config.toml`, else `~/.config/otop/config.toml`.
 /// An empty variable counts as unset, as the XDG spec says.
 pub fn default_path(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match (xdg.filter(|v| !v.is_empty()), home.filter(|v| !v.is_empty())) {
@@ -27,7 +27,7 @@ pub fn default_path(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
         (None, Some(h)) => Path::new(h).join(".config"),
         (None, None) => return None,
     };
-    Some(base.join("gtop").join("config.toml"))
+    Some(base.join("otop").join("config.toml"))
 }
 
 /// A missing file is fine unless the user named it with `--config`.
@@ -101,7 +101,7 @@ mod tests {
     use super::*;
 
     fn p(text: &str) -> Result<Config, String> {
-        parse(text, Path::new("/x/gtop/config.toml"))
+        parse(text, Path::new("/x/otop/config.toml"))
     }
 
     #[test]
@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn unknown_key_names_file_and_key() {
         let e = p("colour = 3").unwrap_err();
-        assert!(e.contains("/x/gtop/config.toml") && e.contains("unknown key `colour`") && e.contains("per_core"), "{e}");
+        assert!(e.contains("/x/otop/config.toml") && e.contains("unknown key `colour`") && e.contains("per_core"), "{e}");
     }
 
     #[test]
@@ -163,30 +163,30 @@ mod tests {
             ("interval = \"fast\"", "interval"),
         ] {
             let e = p(text).unwrap_err();
-            assert!(e.contains("/x/gtop/config.toml") && e.contains(&format!("`{key}`")), "{text}: {e}");
+            assert!(e.contains("/x/otop/config.toml") && e.contains(&format!("`{key}`")), "{text}: {e}");
         }
     }
 
     #[test]
     fn syntax_error_names_the_file() {
         let e = p("sort = ").unwrap_err();
-        assert!(e.starts_with("/x/gtop/config.toml: "), "{e}");
+        assert!(e.starts_with("/x/otop/config.toml: "), "{e}");
     }
 
     #[test]
     fn xdg_wins_then_home_and_empty_counts_as_unset() {
         let t = |x, h| default_path(x, h).map(|p| p.display().to_string());
-        assert_eq!(t(Some("/c"), Some("/h")).as_deref(), Some("/c/gtop/config.toml"));
-        assert_eq!(t(None, Some("/h")).as_deref(), Some("/h/.config/gtop/config.toml"));
-        assert_eq!(t(Some(""), Some("/h")).as_deref(), Some("/h/.config/gtop/config.toml"));
+        assert_eq!(t(Some("/c"), Some("/h")).as_deref(), Some("/c/otop/config.toml"));
+        assert_eq!(t(None, Some("/h")).as_deref(), Some("/h/.config/otop/config.toml"));
+        assert_eq!(t(Some(""), Some("/h")).as_deref(), Some("/h/.config/otop/config.toml"));
         assert_eq!(t(None, None), None);
     }
 
     #[test]
     fn missing_file_is_fine_unless_required() {
-        let path = Path::new("/nonexistent-dir-for-gtop-test/config.toml");
+        let path = Path::new("/nonexistent-dir-for-otop-test/config.toml");
         assert_eq!(load(path, false).unwrap(), Config::default());
-        assert!(load(path, true).unwrap_err().contains("/nonexistent-dir-for-gtop-test/config.toml"));
+        assert!(load(path, true).unwrap_err().contains("/nonexistent-dir-for-otop-test/config.toml"));
     }
 
     #[test]

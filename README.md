@@ -1,18 +1,18 @@
-# gtop
+# otop
 
-gtop is a system monitor for the terminal. It shows CPU, memory, GPU, network, disks and processes in one calm screen.
+otop is a system monitor for the terminal. The name is short for "over the top". It shows CPU, memory, GPU, network, disks and processes in one calm screen.
 
-gtop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result looks like a small desktop app inside the terminal.
+otop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result looks like a small desktop app inside the terminal.
 
-![gtop with the process list](assets/list.png)
+![otop with the process list](assets/list.png)
 
 The detail pane shows more about one process:
 
-![gtop with the detail pane open](assets/details.png)
+![otop with the detail pane open](assets/details.png)
 
 The tree shows which process started which:
 
-![gtop with the process tree](assets/tree.png)
+![otop with the process tree](assets/tree.png)
 
 ## Requirements
 
@@ -22,10 +22,14 @@ The tree shows which process started which:
 
 ## Install
 
-Download the archive for your machine from the [releases page](https://github.com/nhumrich/gtop/releases). There is one for x86_64 and one for aarch64. Each binary is static and needs no libraries. Unpack it and put `gtop` in a folder on your `PATH`:
+On Arch Linux, install `otop-bin` from the AUR:
 
-    tar xzf gtop-*.tar.gz
-    install -Dm755 gtop-*/gtop ~/.local/bin/gtop
+    yay -S otop-bin
+
+On other systems, download the archive for your machine from the [releases page](https://github.com/nhumrich/otop/releases). There is one for x86_64 and one for aarch64. Each binary is static and needs no libraries. Unpack it and put `otop` in a folder on your `PATH`:
+
+    tar xzf otop-*.tar.gz
+    install -Dm755 otop-*/otop ~/.local/bin/otop
 
 Or build it from source:
 
@@ -33,9 +37,9 @@ Or build it from source:
 
 ## Run
 
-    gtop
-    gtop --interval 500
-    gtop --demo
+    otop
+    otop --interval 500
+    otop --demo
 
 ## Keys
 
@@ -81,7 +85,7 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 
 ## Settings file
 
-gtop reads `$XDG_CONFIG_HOME/gtop/config.toml`. If `XDG_CONFIG_HOME` is not set, it reads `~/.config/gtop/config.toml`. Use `--config <file>` to read another file. A missing default file is fine. gtop never writes the file. `--demo` and `--snapshot` read it too.
+otop reads `$XDG_CONFIG_HOME/otop/config.toml`. If `XDG_CONFIG_HOME` is not set, it reads `~/.config/otop/config.toml`. Use `--config <file>` to read another file. A missing default file is fine. otop never writes the file. `--demo` and `--snapshot` read it too.
 
     sort = "mem"       # cpu (lazy), cpu-direct, mem, pid, name, user, threads or command
     reverse = false    # true reverses the normal direction of that sort
@@ -89,7 +93,7 @@ gtop reads `$XDG_CONFIG_HOME/gtop/config.toml`. If `XDG_CONFIG_HOME` is not set,
     tree = false       # start in the process tree
     per_core = false   # show process CPU as a share of one core
 
-Flags override the file. An unknown key or a bad value prints the file, the key and the reason, and gtop exits with a non-zero code before it draws anything.
+Flags override the file. An unknown key or a bad value prints the file, the key and the reason, and otop exits with a non-zero code before it draws anything.
 
 ## License
 

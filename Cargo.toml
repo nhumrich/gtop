@@ -1,11 +1,11 @@
 [package]
-name = "gtop"
-version = "0.1.0"
+name = "otop"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 description = "A system monitor for the terminal"
-repository = "https://github.com/nhumrich/gtop"
+repository = "https://github.com/nhumrich/otop"
 
 [dependencies]
 rustix = { version = "1.1.7", features = ["param", "process"] }

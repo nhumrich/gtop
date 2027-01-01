@@ -40,7 +40,7 @@ pub fn header(cv: &mut Canvas, r: Rect, snap: &Snapshot, state: &State) {
     let mut col = pad;
     let end = r.cols.saturating_sub(pad + right_w + 2);
     let pieces: Vec<Vec<(String, Style)>> = vec![
-        vec![("gtop".into(), cv.bold(t.fg))],
+        vec![("otop".into(), cv.bold(t.fg))],
         vec![(snap.host.name.clone(), val)],
         vec![(snap.host.kernel.clone(), dim)],
         vec![("up ".into(), dim), (format::uptime(snap.host.uptime_secs), val)],

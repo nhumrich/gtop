@@ -30,18 +30,18 @@ jobs:
       - run: cargo build --locked --release --target "$TARGET"
       - name: Package
         run: |
-          name="gtop-$GITHUB_REF_NAME-$TARGET"
+          name="otop-$GITHUB_REF_NAME-$TARGET"
           mkdir "$name"
-          cp "target/$TARGET/release/gtop" README.md LICENSE "$name/"
-          strip "$name/gtop"
-          "$name/gtop" --version
-          "$name/gtop" --snapshot /tmp/check.svg
+          cp "target/$TARGET/release/otop" README.md LICENSE "$name/"
+          strip "$name/otop"
+          "$name/otop" --version
+          "$name/otop" --snapshot /tmp/check.svg
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
-          path: gtop-*.tar.gz*
+          path: otop-*.tar.gz*
           if-no-files-found: error
 
   release:
