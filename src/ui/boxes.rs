@@ -21,6 +21,8 @@ pub struct Group {
     pub name: String,
     pub memory: u64,
     pub procs: usize,
+    /// Programs in the box: 1, or more in the merged box.
+    pub programs: usize,
     /// The last box, made of the groups too small to show.
     pub merged: bool,
 }
@@ -54,7 +56,7 @@ pub fn group(procs: &[&Process]) -> Vec<Group> {
     let mut by: HashMap<String, Group> = HashMap::new();
     for p in procs {
         let name = program(p);
-        let g = by.entry(name.clone()).or_insert(Group { name, memory: 0, procs: 0, merged: false });
+        let g = by.entry(name.clone()).or_insert(Group { name, memory: 0, procs: 0, programs: 1, merged: false });
         g.memory = g.memory.saturating_add(p.memory);
         g.procs += 1;
     }
@@ -64,12 +66,12 @@ pub fn group(procs: &[&Process]) -> Vec<Group> {
 }
 
 fn merge(tail: &[Group]) -> Group {
-    let count: usize = tail.iter().map(|g| if g.merged { g.procs } else { 1 }).sum();
+    let count: usize = tail.iter().map(|g| g.programs).sum();
     Group {
         name: format!("{count} more"),
         memory: tail.iter().map(|g| g.memory).sum(),
-        // Processes, not groups, so the box can say how many it holds.
         procs: tail.iter().map(|g| g.procs).sum(),
+        programs: count,
         merged: true,
     }
 }
@@ -176,13 +178,23 @@ pub fn tint(theme: &Theme, share: f32) -> Rgb {
 
 /// Memory and count, dropping the count, then the precision, before the text needs an ellipsis.
 fn size_text(g: &Group, width: u16) -> String {
-    let count = if g.procs > 1 { format!(" \u{d7}{}", g.procs) } else { String::new() };
+    let count = if g.procs > 1 && !g.merged { format!(" \u{d7}{}", g.procs) } else { String::new() };
     for text in [format!("{}{count}", format::bytes(g.memory)), format::bytes(g.memory), format::bytes_short(g.memory)] {
         if tgk::TextLayer::width_of(&text) <= width {
             return text;
         }
     }
     format::bytes_short(g.memory)
+}
+
+/// Rows above the text.
+fn text_top(rows: u16) -> u16 {
+    u16::from(rows >= 5)
+}
+
+fn share_text(memory: u64, total: u64) -> String {
+    let pct = memory as f32 / total as f32 * 100.0;
+    if pct < 1.0 { "<1%".into() } else { format::percent(pct) }
 }
 
 pub fn draw(cv: &mut Canvas, area: Rect, groups: Vec<Group>, total: u64) {
@@ -198,7 +210,8 @@ pub fn draw(cv: &mut Canvas, area: Rect, groups: Vec<Group>, total: u64) {
     for tile in tiles(groups, area, aspect) {
         let (r, g) = (tile.rect, &tile.group);
         let (x, y) = cv.px(r.col, r.row);
-        let fill = tint(&t, g.memory as f32 / top as f32);
+        // The merged box is not one program, so its size must not make it stand out.
+        let fill = if g.merged { t.card.mix(t.fg, 0.08) } else { tint(&t, g.memory as f32 / top as f32) };
         cv.fill_rrect(
             x + gap,
             y + gap,
@@ -208,7 +221,8 @@ pub fn draw(cv: &mut Canvas, area: Rect, groups: Vec<Group>, total: u64) {
             fill,
             1.0,
         );
-        let inner = r.inset(1, 0);
+        let pad = text_top(r.rows);
+        let inner = Rect::new(r.col + 1, r.row + pad, r.cols.saturating_sub(2), r.rows - pad);
         if inner.cols < 3 || inner.rows == 0 {
             continue;
         }
@@ -218,7 +232,7 @@ pub fn draw(cv: &mut Canvas, area: Rect, groups: Vec<Group>, total: u64) {
             cv.put_fit(inner.col, inner.row + 1, inner.cols, &size, text_style);
         }
         if inner.rows >= 3 && total > 0 {
-            let pct = format::percent(g.memory as f32 / total as f32 * 100.0);
+            let pct = share_text(g.memory, total);
             cv.put_fit(inner.col, inner.row + 2, inner.cols, &pct, text_style);
         }
     }
@@ -351,7 +365,7 @@ mod tests {
         weights
             .iter()
             .enumerate()
-            .map(|(i, w)| Group { name: format!("g{i}"), memory: *w, procs: 1, merged: false })
+            .map(|(i, w)| Group { name: format!("g{i}"), memory: *w, procs: 1, programs: 1, merged: false })
             .collect()
     }
 
@@ -376,6 +390,26 @@ mod tests {
         let merged = t.iter().find(|x| x.group.merged).unwrap();
         let shown = t.iter().filter(|x| !x.group.merged).count();
         assert_eq!(merged.group.name, format!("{} more", 40 - shown));
+    }
+
+    #[test]
+    fn more_box_counts_programs_not_processes() {
+        let many: Vec<Group> = groups(&[10u64; 40]).into_iter().map(|g| Group { procs: 7, ..g }).collect();
+        let t = tiles(many, Rect::new(0, 0, 40, 6), 2.0);
+        let (more, shown) = (t.last().unwrap(), t.len() - 1);
+        assert_eq!(more.group.name, format!("{} more", 40 - shown));
+        assert!(!size_text(&more.group, 30).contains('\u{d7}'), "a process count next to a program count misleads");
+    }
+
+    #[test]
+    fn text_keeps_off_the_top_edge_when_there_is_room() {
+        assert_eq!([1, 2, 3, 4, 5, 20].map(text_top), [0, 0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn a_share_under_one_percent_does_not_read_as_zero() {
+        assert_eq!(share_text(4, 1000), "<1%");
+        assert_eq!(share_text(230, 1000), "23%");
     }
 
     #[test]
@@ -420,7 +454,7 @@ mod tests {
 
     #[test]
     fn size_text_drops_detail_before_cutting() {
-        let g = Group { name: "a".into(), memory: 411 << 20, procs: 12, merged: false };
+        let g = Group { name: "a".into(), memory: 411 << 20, procs: 12, programs: 1, merged: false };
         assert_eq!(size_text(&g, 30), "411 MiB \u{d7}12");
         assert_eq!(size_text(&g, 9), "411 MiB");
         assert!(tgk::TextLayer::width_of(&size_text(&g, 5)) <= 5);
