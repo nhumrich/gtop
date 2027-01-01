@@ -270,7 +270,9 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
     let mut src = source(args);
     let mut snap = src.sample().clone();
     let mut state = initial_state(args, config);
-    let mut next_sample = Instant::now() + WARM_UP;
+    state.smooth_cpu(&snap, 0.0);
+    let mut last_sample = Instant::now();
+    let mut next_sample = last_sample + WARM_UP;
     let mut scene: Option<ui::Scene> = None;
     app.request_redraw(surface).map_err(err)?;
 
@@ -345,6 +347,8 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
         if now >= next_sample {
             if !state.paused {
                 snap = src.sample().clone();
+                state.smooth_cpu(&snap, now.duration_since(last_sample).as_secs_f32());
+                last_sample = now;
                 state.update(Input::Tick, &snap);
                 service(&mut src, &mut state);
                 dirty = true;

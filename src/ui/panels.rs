@@ -566,7 +566,12 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         format!("{} of {}", rows.len(), snap.processes.len())
     };
     let mode = if state.tree { "   tree" } else { "" };
-    let used = cv.segs(c.col, c.row, &[("Processes  ", val), (&count, dim), (mode, dim)]);
+    let cpu_mode = match (state.sort == SortKey::Cpu, state.cpu_lazy) {
+        (false, _) => "",
+        (true, true) => "   cpu lazy",
+        (true, false) => "   cpu direct",
+    };
+    let used = cv.segs(c.col, c.row, &[("Processes  ", val), (&count, dim), (mode, dim), (cpu_mode, dim)]);
     let filtering = state.mode == Mode::Filter;
     if filtering || !state.filter.is_empty() {
         let cursor = if filtering { "\u{258f}" } else { "" };
@@ -710,6 +715,7 @@ pub fn help(cv: &mut Canvas, screen: Rect) {
         ("click", "select row or sort column"),
         ("\u{2190} \u{2192}", "sort by previous or next column"),
         ("c m p n", "sort by cpu, memory, pid, name"),
+        ("C", "CPU sort: lazy (smoothed) or direct"),
         ("Enter", "open or close process details"),
         ("t", "list or process tree"),
         ("[ ]", "fold or unfold a tree branch"),

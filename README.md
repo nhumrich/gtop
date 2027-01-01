@@ -29,7 +29,8 @@ gtop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result
 | Click a row | Select the process |
 | Click a header | Sort by that column. Click again to reverse. |
 | Left Right | Sort by the previous or next column (PID, NAME, USER, CPU, MEM). Hidden columns are skipped. |
-| c m p n | Sort by CPU, memory, PID or name |
+| c m p n | Sort by CPU, memory, PID or name. `c` sorts CPU in the mode you used last. |
+| C | Sort by CPU and switch between lazy and direct. Lazy ranks by a CPU average with a 10 s time constant, so rows do not jump at each sample. Direct ranks by the current value. The CPU column always shows the current value. The title shows the mode while CPU is the sort. |
 | Enter | Open the detail pane for the selected process. Enter on the same process closes it. Enter on another process shows that one. |
 | t | Switch between the list and the process tree |
 | [ ] | In the tree: fold or unfold the selected branch. `[` on a process with no children folds its parent. |
@@ -65,7 +66,7 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 
 gtop reads `$XDG_CONFIG_HOME/gtop/config.toml`. If `XDG_CONFIG_HOME` is not set, it reads `~/.config/gtop/config.toml`. Use `--config <file>` to read another file. A missing default file is fine. gtop never writes the file. `--demo` and `--snapshot` read it too.
 
-    sort = "mem"       # cpu, mem, pid, name or user
+    sort = "mem"       # cpu (lazy), cpu-direct, mem, pid, name or user
     reverse = false    # true reverses the normal direction of that sort
     interval = 1000    # 250 to 5000, in milliseconds
     tree = false       # start in the process tree

@@ -161,6 +161,20 @@ mod tests {
     }
 
     #[test]
+    fn title_names_the_cpu_sort_mode_only_while_sorting_by_cpu() {
+        let snap = demo::snapshot();
+        let mut state = State::new(1000);
+        let shows = |state: &State, word: &str| {
+            render(&snap, state, (80, 24), (10, 20), &Theme::new(None, None)).text.iter().any(|r| r.text.contains(word))
+        };
+        assert!(!shows(&state, "cpu lazy") && !shows(&state, "cpu direct"));
+        state.update(state::Input::Char('c'), &snap);
+        assert!(shows(&state, "cpu lazy"));
+        state.update(state::Input::Char('C'), &snap);
+        assert!(shows(&state, "cpu direct"));
+    }
+
+    #[test]
     fn per_core_cpu_fits_its_column_and_bars_clamp() {
         let mut snap = demo::snapshot();
         snap.processes[0].cpu = 100.0;

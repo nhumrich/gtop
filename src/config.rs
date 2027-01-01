@@ -4,11 +4,15 @@ use std::path::{Path, PathBuf};
 
 use crate::ui::state::{SortKey, State};
 
+const SORT_NAMES: &str = "cpu, cpu-direct, mem, pid, name or user";
+
 pub const KEYS: [&str; 5] = ["sort", "reverse", "interval", "tree", "per_core"];
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
     pub sort: Option<SortKey>,
+    /// `sort = "cpu-direct"`: rank CPU by the current value, not the smoothed one.
+    pub cpu_direct: bool,
     pub reverse: bool,
     pub interval: Option<u32>,
     pub tree: bool,
@@ -45,8 +49,9 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, String> {
             "sort" => {
                 let name = value.as_str().ok_or_else(|| bad("expected a string"))?;
                 out.sort = Some(sort_key(name).ok_or_else(|| {
-                    format!("{at}: key `sort`: unknown value \"{name}\", expected cpu, mem, pid, name or user")
+                    format!("{at}: key `sort`: unknown value \"{name}\", expected {SORT_NAMES}")
                 })?);
+                out.cpu_direct = name == "cpu-direct";
             }
             "reverse" => out.reverse = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "tree" => out.tree = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
@@ -66,7 +71,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, String> {
 
 fn sort_key(name: &str) -> Option<SortKey> {
     match name {
-        "cpu" => Some(SortKey::Cpu),
+        "cpu" | "cpu-direct" => Some(SortKey::Cpu),
         "mem" | "memory" => Some(SortKey::Mem),
         "pid" => Some(SortKey::Pid),
         "name" => Some(SortKey::Name),
@@ -81,6 +86,7 @@ pub fn apply(config: &Config, state: &mut State) {
         state.sort = key;
         state.desc = key.default_desc();
     }
+    state.cpu_lazy = !config.cpu_direct;
     if config.reverse {
         state.desc = !state.desc;
     }
@@ -106,8 +112,20 @@ mod tests {
         let c = p("sort = \"cpu\"\nreverse = true\ninterval = 500\ntree = true\nper_core = true\n").unwrap();
         assert_eq!(
             c,
-            Config { sort: Some(SortKey::Cpu), reverse: true, interval: Some(500), tree: true, per_core: true }
+            Config { sort: Some(SortKey::Cpu), cpu_direct: false, reverse: true, interval: Some(500), tree: true, per_core: true }
         );
+    }
+
+    #[test]
+    fn cpu_is_lazy_and_cpu_direct_is_not() {
+        let mut s = State::new(1000);
+        apply(&p("sort = \"cpu\"").unwrap(), &mut s);
+        assert!(s.sort == SortKey::Cpu && s.cpu_lazy);
+        apply(&p("sort = \"cpu-direct\"").unwrap(), &mut s);
+        assert!(s.sort == SortKey::Cpu && !s.cpu_lazy);
+        apply(&p("sort = \"mem\"").unwrap(), &mut s);
+        assert!(s.cpu_lazy, "other sorts keep the default");
+        assert!(p("sort = \"x\"").unwrap_err().contains("cpu-direct"));
     }
 
     #[test]

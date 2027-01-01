@@ -9,6 +9,8 @@ use crate::sample::{Details, Process, Series, Snapshot};
 pub const INTERVALS_MS: [u32; 7] = [250, 500, 1000, 1500, 2000, 3000, 5000];
 const FILTER_MAX: usize = 64;
 const WHEEL_LINES: i32 = 3;
+/// Time constant of the lazy CPU average.
+const CPU_SMOOTHING_SECS: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -110,6 +112,10 @@ pub struct State {
     pub pane: Option<Pane>,
     /// Show processes as a parent and child tree.
     pub tree: bool,
+    /// Rank CPU by a smoothed value, so rows do not jump at every sample.
+    pub cpu_lazy: bool,
+    /// Smoothed CPU by pid, with the start time that says which process it belongs to.
+    smooth: HashMap<u32, (u64, f32)>,
     /// Show process CPU as a share of one core, so it can pass 100.
     pub per_core: bool,
     /// Folded branches, by pid and start time so a reused pid does not inherit the fold.
@@ -135,6 +141,8 @@ impl State {
             columns: SORT_ORDER.to_vec(),
             pane: None,
             tree: false,
+            cpu_lazy: true,
+            smooth: HashMap::new(),
             per_core: false,
             collapsed: HashMap::new(),
             refresh: false,
@@ -148,11 +156,39 @@ impl State {
             SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             SortKey::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
             SortKey::User => a.user.cmp(&b.user),
+            SortKey::Cpu if self.cpu_lazy => self.lazy_cpu(a).total_cmp(&self.lazy_cpu(b)),
             SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
             SortKey::Mem => a.memory.cmp(&b.memory),
         };
         let ord = if self.desc { ord.reverse() } else { ord };
         ord.then(a.pid.cmp(&b.pid))
+    }
+
+    /// The value lazy CPU sort ranks by. Falls back to the current reading before the first sample.
+    pub fn lazy_cpu(&self, p: &Process) -> f32 {
+        self.smooth.get(&p.pid).filter(|(start, _)| *start == p.start).map_or(p.cpu, |(_, v)| *v)
+    }
+
+    #[cfg(test)]
+    fn smooth_len(&self) -> usize {
+        self.smooth.len()
+    }
+
+    /// Folds one sample into the averages. `dt` is the real time since the last one, in seconds.
+    pub fn smooth_cpu(&mut self, snap: &Snapshot, dt: f32) {
+        let alpha = 1.0 - (-dt.max(0.0) / CPU_SMOOTHING_SECS).exp();
+        let old = std::mem::take(&mut self.smooth);
+        self.smooth = snap
+            .processes
+            .iter()
+            .map(|p| {
+                let value = match old.get(&p.pid) {
+                    Some((start, v)) if *start == p.start => v + alpha * (p.cpu - v),
+                    _ => p.cpu,
+                };
+                (p.pid, (p.start, value))
+            })
+            .collect();
     }
 
     /// The rows on screen, in order: a sorted list, or a tree whose siblings follow the sort.
@@ -365,6 +401,10 @@ impl State {
             }
             Input::Click(Hit::Header(key)) => self.sort_by(key),
             Input::Char('c') => self.sort_by_key(SortKey::Cpu),
+            Input::Char('C') => {
+                self.cpu_lazy = !self.cpu_lazy;
+                self.sort_by_key(SortKey::Cpu);
+            }
             Input::Char('m') => self.sort_by_key(SortKey::Mem),
             Input::Char('p') => self.sort_by_key(SortKey::Pid),
             Input::Char('n') => self.sort_by_key(SortKey::Name),
@@ -1150,5 +1190,114 @@ mod tests {
         st.update(Input::Click(Hit::Row(2)), &s);
         st.update(Input::Char('['), &s);
         assert_eq!(pids(&st, &s).len(), 5);
+    }
+
+    fn rank(st: &State, s: &Snapshot) -> Vec<u32> {
+        st.view(s).iter().map(|p| p.pid).collect()
+    }
+
+    fn with_cpu(pairs: &[(u32, f32)]) -> Snapshot {
+        snap(pairs.iter().map(|&(pid, cpu)| proc(pid, "p", cpu, 1)).collect())
+    }
+
+    #[test]
+    fn lazy_cpu_is_the_default_and_direct_follows_the_current_value() {
+        let mut st = State::new(1000);
+        assert!(st.cpu_lazy);
+        st.update(Input::Char('c'), &five());
+        assert!(st.cpu_lazy && st.sort == SortKey::Cpu && st.desc);
+        st.update(Input::Char('c'), &five());
+        assert!(st.cpu_lazy && st.desc, "a repeated c changes nothing");
+    }
+
+    #[test]
+    fn capital_c_switches_between_lazy_and_direct_and_sorts_by_cpu() {
+        let mut st = State::new(1000);
+        st.update(Input::Char('C'), &five());
+        assert!(!st.cpu_lazy && st.sort == SortKey::Cpu);
+        st.update(Input::Char('C'), &five());
+        assert!(st.cpu_lazy && st.sort == SortKey::Cpu);
+    }
+
+    #[test]
+    fn lazy_rank_lags_a_spike_and_direct_does_not() {
+        let mut lazy = by_cpu();
+        let mut direct = by_cpu();
+        direct.cpu_lazy = false;
+        let calm = with_cpu(&[(1, 50.0), (2, 10.0)]);
+        lazy.smooth_cpu(&calm, 1.0);
+        assert_eq!(rank(&lazy, &calm), [1, 2]);
+        let spike = with_cpu(&[(1, 50.0), (2, 90.0)]);
+        lazy.smooth_cpu(&spike, 1.0);
+        assert_eq!(rank(&lazy, &spike), [1, 2], "one spike does not move the row");
+        assert_eq!(rank(&direct, &spike), [2, 1]);
+        for _ in 0..30 {
+            lazy.smooth_cpu(&spike, 1.0);
+        }
+        assert_eq!(rank(&lazy, &spike), [2, 1], "a lasting change moves it");
+    }
+
+    #[test]
+    fn smoothing_depends_on_elapsed_time_not_sample_count() {
+        let (a, b) = (with_cpu(&[(1, 0.0)]), with_cpu(&[(1, 100.0)]));
+        let mut fast = by_cpu();
+        let mut slow = by_cpu();
+        fast.smooth_cpu(&a, 0.0);
+        slow.smooth_cpu(&a, 0.0);
+        for _ in 0..10 {
+            fast.smooth_cpu(&b, 0.5);
+        }
+        slow.smooth_cpu(&b, 5.0);
+        let (f, s) = (fast.lazy_cpu(&b.processes[0]), slow.lazy_cpu(&b.processes[0]));
+        assert!((f - s).abs() < 0.01, "{f} vs {s}");
+        let expect = 100.0 * (1.0 - (-0.5f32).exp());
+        assert!((s - expect).abs() < 0.1, "time constant is 10 s: {s}");
+    }
+
+    #[test]
+    fn a_new_process_starts_at_its_first_reading_and_exits_are_dropped() {
+        let mut st = by_cpu();
+        st.smooth_cpu(&with_cpu(&[(1, 80.0)]), 1.0);
+        assert_eq!(st.lazy_cpu(&with_cpu(&[(1, 80.0)]).processes[0]), 80.0);
+        st.smooth_cpu(&with_cpu(&[(2, 5.0)]), 1.0);
+        assert_eq!(st.smooth_len(), 1);
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_inherit_the_old_average() {
+        let mut st = by_cpu();
+        let mut old = with_cpu(&[(1, 90.0)]);
+        old.processes[0].start = 1;
+        st.smooth_cpu(&old, 1.0);
+        let mut new = with_cpu(&[(1, 2.0)]);
+        new.processes[0].start = 2;
+        st.smooth_cpu(&new, 1.0);
+        assert_eq!(st.lazy_cpu(&new.processes[0]), 2.0);
+    }
+
+    #[test]
+    fn tree_siblings_use_the_lazy_cpu_too() {
+        let mut st = treed();
+        st.update(Input::Char('c'), &family());
+        let mut s = family();
+        st.smooth_cpu(&s, 1.0);
+        s.processes[2].cpu = 40.0;
+        st.smooth_cpu(&s, 1.0);
+        let order: Vec<u32> = st.view(&s).iter().map(|p| p.pid).collect();
+        let (editor, build) = (order.iter().position(|p| *p == 3), order.iter().position(|p| *p == 4));
+        assert!(build < editor, "lazy keeps build first: {order:?}");
+        st.cpu_lazy = false;
+        let order: Vec<u32> = st.view(&s).iter().map(|p| p.pid).collect();
+        assert!(order.iter().position(|p| *p == 3) < order.iter().position(|p| *p == 4), "{order:?}");
+    }
+
+    #[test]
+    fn arrows_keep_the_cpu_mode() {
+        let mut st = State::new(1000);
+        st.update(Input::Char('C'), &five());
+        st.update(Input::Right, &five());
+        st.update(Input::Left, &five());
+        assert_eq!(st.sort, SortKey::Cpu);
+        assert!(!st.cpu_lazy);
     }
 }
