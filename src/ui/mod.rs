@@ -7,6 +7,7 @@ pub mod format;
 pub mod layout;
 pub mod panels;
 pub mod state;
+pub mod tree;
 pub mod svg;
 pub mod theme;
 
@@ -122,6 +123,13 @@ mod tests {
         let plain = State::new(1000);
         let (snap, open) = with_pane(false);
         let (_, gone) = with_pane(true);
+        let mut tree = with_pane(false).1;
+        let mut tree_core = State::new(1000);
+        for state in [&mut tree, &mut tree_core] {
+            for key in ['t', 'i', '['] {
+                state.update(state::Input::Char(key), &snap);
+            }
+        }
         let theme = Theme::new(None, None);
         for cols in 0..=200u16 {
             for rows in [0u16, 1, 2, 3, 5, 7, 8, 9, 12, 16, 24, 35, 45, 60] {
@@ -129,11 +137,42 @@ mod tests {
                     continue;
                 }
                 check_text(&scene(cols, rows, &plain));
-                for state in [&open, &gone] {
+                for state in [&open, &gone, &tree, &tree_core] {
                     check_text(&render(&snap, state, (cols, rows), (10, 20), &theme));
                 }
             }
         }
+    }
+
+    #[test]
+    fn tree_mode_draws_guides_and_fold_counts() {
+        let snap = demo::snapshot();
+        let mut state = State::new(1000);
+        state.update(state::Input::Char('t'), &snap);
+        let s = render(&snap, &state, (160, 45), (10, 20), &Theme::new(None, None));
+        assert!(s.text.iter().any(|r| r.text.contains('\u{251c}') || r.text.contains('\u{2514}')), "guide lines");
+        assert!(s.text.iter().any(|r| r.text == "tree" || r.text.contains("tree")));
+        let fold = state.rows(&snap).iter().find(|r| r.descendants > 0).map(|r| r.p.pid).expect("a parent");
+        state.update(state::Input::Click(Hit::Row(fold)), &snap);
+        state.update(state::Input::Char('['), &snap);
+        let s = render(&snap, &state, (160, 45), (10, 20), &Theme::new(None, None));
+        assert!(s.text.iter().any(|r| r.text.contains(" +")), "fold count");
+        assert!(s.table_rows > 0);
+    }
+
+    #[test]
+    fn per_core_cpu_fits_its_column_and_bars_clamp() {
+        let mut snap = demo::snapshot();
+        snap.processes[0].cpu = 100.0;
+        snap.cpu.cores = vec![0.0; 24];
+        let mut state = State::new(1000);
+        state.sort = state::SortKey::Cpu;
+        state.update(state::Input::Char('i'), &snap);
+        let s = render(&snap, &state, (160, 45), (10, 20), &Theme::new(None, None));
+        assert!(s.text.iter().any(|r| r.text.contains("2400.0")), "2400.0 shows whole");
+        assert!(s.text.iter().any(|r| r.text.contains("CORE%")));
+        let off = render(&snap, &State::new(1000), (160, 45), (10, 20), &Theme::new(None, None));
+        assert!(off.text.iter().any(|r| r.text.contains("CPU%")) && !off.text.iter().any(|r| r.text.contains("2400")));
     }
 
     #[test]
@@ -293,5 +332,42 @@ mod tests {
             std::hint::black_box(render(&snap, &state, (200, 60), (10, 20), &theme));
         }
         println!("render 200x60 @10x20: {:?} per frame", start.elapsed() / n);
+    }
+
+    /// Run with `cargo test --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn render_1000_processes_timing() {
+        let mut snap = demo::snapshot();
+        let template = snap.processes[0].clone();
+        snap.processes = (0..1000u32)
+            .map(|i| {
+                let mut p = template.clone();
+                p.pid = 100 + i;
+                p.start = u64::from(i);
+                p.parent = if i < 10 { None } else { Some(100 + (i - 10) / 3) };
+                p.name = format!("proc-{i}");
+                p.cpu = (i % 97) as f32;
+                p.memory = u64::from(i) * 1_000_003;
+                p
+            })
+            .collect();
+        let theme = Theme::new(None, None);
+        let n = 50;
+        for (label, tree, per_core) in [("list", false, false), ("tree", true, false), ("tree+per-core", true, true)] {
+            let mut state = State::new(1000);
+            state.tree = tree;
+            state.per_core = per_core;
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(render(&snap, &state, (160, 45), (10, 20), &theme));
+            }
+            println!("1000 procs, {label}: render {:?}", start.elapsed() / n);
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(state.rows(&snap));
+            }
+            println!("1000 procs, {label}: rows() {:?}", start.elapsed() / n);
+        }
     }
 }

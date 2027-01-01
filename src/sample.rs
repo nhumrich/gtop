@@ -106,6 +106,8 @@ pub struct Disk {
 pub struct Process {
     pub pid: u32,
     pub parent: Option<u32>,
+    /// Start time. With the pid it names one process, because the kernel reuses pids.
+    pub start: u64,
     pub name: String,
     pub command: String,
     pub user: String,

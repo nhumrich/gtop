@@ -2,6 +2,7 @@
 
 use super::draw::{Canvas, Grow, Rect, Style};
 use super::detail;
+use super::tree;
 use super::format;
 use super::layout;
 use super::state::{Hit, Mode, SortKey, State};
@@ -85,6 +86,9 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
             ("/", "filter"),
             ("\u{2190}/\u{2192}", "sort"),
             ("Enter", "details"),
+            ("t", "tree"),
+            ("[ ]", "fold"),
+            ("i", "per-core"),
             ("x", "term"),
             ("X", "kill"),
             ("space", "pause"),
@@ -101,12 +105,16 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
         "/" => 3,
         "\u{2190}/\u{2192}" => 4,
         "Enter" => 5,
-        "x" => 6,
-        "X" => 7,
-        "space" => 8,
-        _ => 9,
+        "t" => 6,
+        "x" => 7,
+        "X" => 8,
+        "i" => 9,
+        "[ ]" => 10,
+        "space" => 11,
+        _ => 12,
     };
-    let mut order: Vec<usize> = (0..hints.len()).collect();
+    let shown = |k: &str| k != "[ ]" || state.tree;
+    let mut order: Vec<usize> = (0..hints.len()).filter(|i| shown(hints[*i].0)).collect();
     order.sort_by_key(|i| priority(hints[*i].0));
     let limit = r.cols.saturating_sub(4);
     let (mut keep, mut used) = (vec![false; hints.len()], 0u16);
@@ -486,6 +494,9 @@ fn disk_one_row(cv: &mut Canvas, c: Rect, row: u16, d: &Disk) {
     }
 }
 
+/// Fits 9999.9, so a process on 24 cores can show 2400.0.
+const CPU_VALUE: u16 = 6;
+
 struct Column {
     key: SortKey,
     label: &'static str,
@@ -516,7 +527,7 @@ fn columns(width: u16) -> Vec<Column> {
     if show_user {
         fixed.push((SortKey::User, "USER", 10, false));
     }
-    fixed.push((SortKey::Cpu, "CPU%", if show_bar { 5 + 1 + 8 } else { 5 }, true));
+    fixed.push((SortKey::Cpu, "CPU%", if show_bar { CPU_VALUE + 1 + 8 } else { CPU_VALUE }, true));
     fixed.push((SortKey::Mem, "MEM", 5, true));
     let spent: u16 = fixed.iter().map(|f| f.2).sum::<u16>() + spacing * (fixed.len() as u16 - 1);
     let free = width.saturating_sub(spent);
@@ -546,15 +557,16 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         return 0;
     }
     let t = cv.theme.clone();
-    let view = state.view(snap);
+    let rows = state.rows(snap);
     let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
 
-    let count = if view.len() == snap.processes.len() {
-        view.len().to_string()
+    let count = if rows.len() == snap.processes.len() {
+        rows.len().to_string()
     } else {
-        format!("{} of {}", view.len(), snap.processes.len())
+        format!("{} of {}", rows.len(), snap.processes.len())
     };
-    let used = cv.segs(c.col, c.row, &[("Processes  ", val), (&count, dim)]);
+    let mode = if state.tree { "   tree" } else { "" };
+    let used = cv.segs(c.col, c.row, &[("Processes  ", val), (&count, dim), (mode, dim)]);
     let filtering = state.mode == Mode::Filter;
     if filtering || !state.filter.is_empty() {
         let cursor = if filtering { "\u{258f}" } else { "" };
@@ -576,13 +588,14 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         None => detail::Fit { form: detail::Form::TooSmall, rows: 0 },
     };
     if let Some(pane) = &state.pane {
-        detail::draw(cv, card, c, fit, pane, snap);
+        detail::draw(cv, card, c, fit, pane, snap, state.per_core);
     }
     let cols = columns(c.cols);
     let head = c.row + 1 + fit.rows;
     for col in &cols {
         let arrow = if state.sort == col.key { if state.desc { "\u{25be}" } else { "\u{25b4}" } } else { "" };
-        let label = format!("{}{arrow}", col.label);
+        let name = if col.key == SortKey::Cpu && state.per_core { "CORE%" } else { col.label };
+        let label = format!("{name}{arrow}");
         let style = if state.sort == col.key { cv.bold(t.fg) } else { dim };
         let label = tgk::TextLayer::truncate(&label, col.width);
         let w = tgk::TextLayer::width_of(&label);
@@ -599,9 +612,11 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
     if page == 0 {
         return 0;
     }
-    let scroll = state.scroll_for(view.len(), page);
-    let selected = state.selected_index(&view);
-    for (i, p) in view.iter().enumerate().skip(scroll).take(page) {
+    let scroll = state.scroll_for(rows.len(), page);
+    let selected = state.selected_row(&rows);
+    let scale = if state.per_core { snap.cpu.cores.len().max(1) as f32 } else { 1.0 };
+    for (i, r) in rows.iter().enumerate().skip(scroll).take(page) {
+        let p = r.p;
         let row = head + 1 + (i - scroll) as u16;
         if state.selected.is_some() && i == selected {
             cv.row_highlight(Rect::new(card.col + 1, row, card.cols.saturating_sub(2), 1), t.card_hi);
@@ -611,14 +626,16 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
             let x = c.col + col.col;
             match col.key {
                 SortKey::Pid => cv.put(x + col.width.saturating_sub(digits(p.pid)), row, &p.pid.to_string(), dim),
-                SortKey::Name => cv.put_fit(x, row, col.width, &p.name, cv.style(t.fg)),
+                SortKey::Name => name_cell(cv, x, row, col.width, r),
                 SortKey::Command => cv.put_fit(x, row, col.width, &p.command, dim),
                 SortKey::User => cv.put_fit(x, row, col.width, &p.user, dim),
                 SortKey::Cpu => {
-                    let txt = format::pad_left(&format!("{:.1}", p.cpu.clamp(0.0, 100.0)), 5);
-                    cv.put(x, row, &txt, if p.cpu >= 0.05 { cv.style(t.fg) } else { dim });
-                    if col.width >= 14 {
-                        cv.bar(x + 6, row, 8, 0.26, p.cpu / 100.0, t.level(p.cpu, t.cpu), 0.0);
+                    let share = p.cpu * scale;
+                    let txt = format::pad_left(&format!("{:.1}", share.clamp(0.0, 9999.9)), usize::from(CPU_VALUE));
+                    cv.put(x, row, &txt, if share >= 0.05 { cv.style(t.fg) } else { dim });
+                    if col.width > CPU_VALUE + 8 {
+                        let level = share.min(100.0);
+                        cv.bar(x + CPU_VALUE + 1, row, 8, 0.26, level / 100.0, t.level(level, t.cpu), 0.0);
                     }
                 }
                 SortKey::Mem => {
@@ -627,10 +644,28 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
             }
         }
     }
-    if view.len() > page {
-        scrollbar(cv, card, head + 1, page, scroll, view.len());
+    if rows.len() > page {
+        scrollbar(cv, card, head + 1, page, scroll, rows.len());
     }
     page
+}
+
+/// NAME cell: quiet guide lines, the name, and the count of rows a fold hides.
+fn name_cell(cv: &mut Canvas, x: u16, row: u16, width: u16, r: &tree::Row) {
+    let t = cv.theme.clone();
+    let dim = cv.style(t.dim);
+    let name_style = if r.dim { dim } else { cv.style(t.fg) };
+    // Leave the name at least half the column.
+    let skip = r.prefix.chars().count().saturating_sub(usize::from((width / 2) & !1));
+    let prefix: String = r.prefix.chars().skip(skip).collect();
+    let mut at = x + cv.segs(x, row, &[(&prefix, dim)]);
+    let count = if r.collapsed { format!(" +{}", r.descendants) } else { String::new() };
+    let room = (x + width).saturating_sub(at);
+    let name = tgk::TextLayer::truncate(&r.p.name, room.saturating_sub(tgk::TextLayer::width_of(&count)));
+    at += cv.segs(at, row, &[(&name, name_style)]);
+    if at < x + width {
+        cv.put_fit(at, row, x + width - at, &count, dim);
+    }
 }
 
 fn digits(n: u32) -> u16 {
@@ -676,6 +711,9 @@ pub fn help(cv: &mut Canvas, screen: Rect) {
         ("\u{2190} \u{2192}", "sort by previous or next column"),
         ("c m p n", "sort by cpu, memory, pid, name"),
         ("Enter", "open or close process details"),
+        ("t", "list or process tree"),
+        ("[ ]", "fold or unfold a tree branch"),
+        ("i", "CPU per machine or per core"),
         ("/", "filter (Enter keeps, Esc clears)"),
         ("x", "send TERM to selection"),
         ("X", "send KILL to selection"),

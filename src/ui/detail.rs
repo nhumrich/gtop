@@ -61,8 +61,9 @@ fn line(cv: &mut Canvas, col: u16, row: u16, width: u16, pieces: &[Piece]) {
     }
 }
 
-fn pct1(v: f32) -> String {
-    format!("{:.1}%", v.max(0.0))
+/// CPU share with one decimal. A per-core share says so, because it can pass 100.
+fn pct1(v: f32, per_core: bool) -> String {
+    format!("{:.1}%{}", v.clamp(0.0, 9999.9), if per_core { " core" } else { "" })
 }
 
 fn pair(cv: &Canvas, label: &str, value: String) -> Piece {
@@ -114,7 +115,7 @@ fn io_text(rate: Option<f64>, total: Option<u64>) -> String {
     }
 }
 
-pub fn draw(cv: &mut Canvas, card: Rect, c: Rect, fit: Fit, pane: &Pane, snap: &Snapshot) {
+pub fn draw(cv: &mut Canvas, card: Rect, c: Rect, fit: Fit, pane: &Pane, snap: &Snapshot, per_core: bool) {
     let t = cv.theme.clone();
     let top = c.row + 1;
     if fit.form == Form::TooSmall {
@@ -142,17 +143,18 @@ pub fn draw(cv: &mut Canvas, card: Rect, c: Rect, fit: Fit, pane: &Pane, snap: &
         cv.clip = old;
         return;
     };
-    let cpu = pane.cpu.last();
+    let mult = if per_core { snap.cpu.cores.len().max(1) as f32 } else { 1.0 };
+    let cpu = pane.cpu.last() * mult;
     let cpu_piece = vec![
         ("CPU ".to_owned(), cv.style(t.dim)),
-        (pct1(cpu), cv.bold(t.level(cpu, t.cpu))),
+        (pct1(cpu, per_core), cv.bold(t.level(cpu.min(100.0), t.cpu))),
     ];
     // Padding above and below keeps text off the lifted edge.
     let pad = u16::from(fit.rows >= 4);
     let top = top + if fit.form == Form::Full { 0 } else { pad };
     let cwd = or_dash(d.cwd.as_deref(), str::to_owned);
     match fit.form {
-        Form::Full => full(cv, c, top + 1, fit.rows - 2, head, d, pane, snap, &cwd),
+        Form::Full => full(cv, c, top + 1, fit.rows - 2, head, d, (pane, snap, &cwd), (mult, per_core)),
         Form::Mid => {
             line(cv, c.col, top, c.cols, &[head]);
             line(cv, c.col, top + 1, c.cols, &info(cv, d));
@@ -198,14 +200,14 @@ fn command(cv: &mut Canvas, c: Rect, row: u16, rows: u16, d: &Details) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn full(cv: &mut Canvas, c: Rect, top: u16, rows: u16, head: Piece, d: &Details, pane: &Pane, snap: &Snapshot, cwd: &str) {
+fn full(cv: &mut Canvas, c: Rect, top: u16, rows: u16, head: Piece, d: &Details, (pane, snap, cwd): (&Pane, &Snapshot, &str), (mult, per_core): (f32, bool)) {
     let t = cv.theme.clone();
     line(cv, c.col, top, c.cols, &[head]);
     line(cv, c.col, top + 1, c.cols, &info(cv, d));
-    let cpu = pane.cpu.last();
+    let cpu = pane.cpu.last() * mult;
     let left = if c.cols >= 66 { 40 } else { c.cols };
     let rows4 = [
-        vec![("CPU    ".to_owned(), cv.style(t.dim)), (pct1(cpu), cv.bold(t.level(cpu, t.cpu)))],
+        vec![("CPU    ".to_owned(), cv.style(t.dim)), (pct1(cpu, per_core), cv.bold(t.level(cpu.min(100.0), t.cpu)))],
         vec![("MEM    ".to_owned(), cv.style(t.dim)), (mem_text(d, snap), cv.style(t.fg))],
         vec![("READ   ".to_owned(), cv.style(t.dim)), (io_text(d.read_rate, d.read_total), cv.style(t.fg))],
         vec![("WRITE  ".to_owned(), cv.style(t.dim)), (io_text(d.write_rate, d.write_total), cv.style(t.fg))],
@@ -218,11 +220,11 @@ fn full(cv: &mut Canvas, c: Rect, top: u16, rows: u16, head: Piece, d: &Details,
         let gw = c.right().saturating_sub(gx);
         let (x, y) = cv.px(gx, top + 2);
         let (w, h) = (f32::from(gw) * cv.cw, 4.0 * cv.ch - 2.0 * cv.s);
-        let vals: Vec<f32> = pane.cpu.values().collect();
+        let vals: Vec<f32> = pane.cpu.values().map(|v| v * mult).collect();
         let max = vals.iter().copied().fold(5.0_f32, f32::max);
         let scaled: Vec<f32> = vals.iter().map(|v| v / max).collect();
         cv.grid(x, y, w, h);
-        cv.graph(x, y, w, h, &scaled, t.level(cpu, t.cpu), Grow::Up);
+        cv.graph(x, y, w, h, &scaled, t.level(cpu.min(100.0), t.cpu), Grow::Up);
     }
     let (dim, fg) = (cv.style(t.dim), cv.style(t.fg));
     cv.put(c.col, top + 6, "cwd", dim);

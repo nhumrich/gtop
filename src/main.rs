@@ -20,6 +20,8 @@ Options:
   --demo                 use fake data
   --snapshot <file.svg>  write one frame as SVG and exit
   --size <COLSxROWS>     size for --snapshot (default 160x45)
+  --tree                 start in the process tree
+  --per-core             show process CPU as a share of one core
   --details              open the detail pane of the first row in --snapshot
   --help                 show this help
   --version              show the version
@@ -32,6 +34,8 @@ struct Args {
     snapshot: Option<String>,
     size: (u16, u16),
     details: bool,
+    tree: bool,
+    per_core: bool,
 }
 
 enum Parsed {
@@ -40,7 +44,7 @@ enum Parsed {
 }
 
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let mut out = Args { interval: 1000, demo: false, snapshot: None, size: (160, 45), details: false };
+    let mut out = Args { interval: 1000, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, per_core: false };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -49,6 +53,8 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--version" | "-V" => return Ok(Parsed::Exit(format!("gtop {}", env!("CARGO_PKG_VERSION")))),
             "--demo" => out.demo = true,
             "--details" => out.details = true,
+            "--tree" => out.tree = true,
+            "--per-core" => out.per_core = true,
             "--interval" => {
                 let v = value("--interval")?;
                 let ms: u32 = v.parse().map_err(|_| format!("bad interval: {v}"))?;
@@ -141,6 +147,8 @@ fn write_snapshot(args: &Args, path: &str) -> Result<(), String> {
     std::thread::sleep(WARM_UP);
     let snap = src.sample().clone();
     let mut state = State::new(args.interval);
+    state.tree = args.tree;
+    state.per_core = args.per_core;
     if args.details {
         state.update(Input::Enter, &snap);
         service(&mut src, &mut state);
@@ -229,6 +237,8 @@ fn event_loop(app: &mut tgk::App, args: &Args) -> Result<(), String> {
     let mut src = source(args);
     let mut snap = src.sample().clone();
     let mut state = State::new(args.interval);
+    state.tree = args.tree;
+    state.per_core = args.per_core;
     let mut next_sample = Instant::now() + WARM_UP;
     let mut scene: Option<ui::Scene> = None;
     app.request_redraw(surface).map_err(err)?;

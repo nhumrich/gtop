@@ -150,12 +150,14 @@ fn base() -> Snapshot {
         ("node", "node /home/nick/app/server.js --port 8080", "nick", 0.8),
         ("zsh", "-zsh", "nick", 0.0),
     ];
-    let processes: Vec<Process> = (0..60u32)
+    let mut processes: Vec<Process> = (0..60u32)
         .map(|i| {
             let (name, command, user, mem) = proc_list[i as usize % proc_list.len()];
+            let pid = 1000 + i * 137 % 9000 + i;
             Process {
-                pid: 1000 + i * 137 % 9000 + i,
-                parent: Some(1),
+                pid,
+                parent: None,
+                start: u64::from(pid) * 1000,
                 name: if i < 20 { name.to_owned() } else { format!("{name}-{i}") },
                 command: command.to_owned(),
                 user: user.to_owned(),
@@ -164,6 +166,11 @@ fn base() -> Snapshot {
             }
         })
         .collect();
+    // A three-way tree under the first five roots, so tree mode has something to show.
+    let pids: Vec<u32> = processes.iter().map(|p| p.pid).collect();
+    for (i, p) in processes.iter_mut().enumerate().skip(5) {
+        p.parent = Some(pids[(i - 5) / 3]);
+    }
     Snapshot {
         host: Host {
             name: "orbit".into(),

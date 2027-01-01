@@ -31,6 +31,9 @@ gtop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result
 | Left Right | Sort by the previous or next column (PID, NAME, USER, CPU, MEM). Hidden columns are skipped. |
 | c m p n | Sort by CPU, memory, PID or name |
 | Enter | Open the detail pane for the selected process. Enter on the same process closes it. Enter on another process shows that one. |
+| t | Switch between the list and the process tree |
+| [ ] | In the tree: fold or unfold the selected branch. `[` on a process with no children folds its parent. |
+| i | Show process CPU as a share of the whole machine or of one core (can pass 100) |
 | / | Filter. Enter keeps the filter. Esc clears it. |
 | x | Send TERM to the selected process (asks first) |
 | X | Send KILL to the selected process (asks first) |
@@ -40,6 +43,8 @@ gtop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result
 | Esc | Close the open window, then the filter input, then the detail pane, then clear the filter, then quit |
 | q, Ctrl+C | Quit |
 
+In the tree, each child sits under its parent and the siblings follow the active sort. A folded branch shows `+N`, the count of hidden processes. Its CPU and MEM are its own values. With a filter, the tree shows the matches and their parents (dimmed). Folds do not hide a match. The CPU column header reads CORE% in per-core mode. The CPU card does not change.
+
 The default sort is memory, largest first. The detail pane shows the name, PID, state, user, parent, run time, threads, CPU history, memory, disk rates and totals, working directory, and the full command. A dash means the system hides the value. The pane stays open with an "exited" label when the process ends.
 
 ## Flags
@@ -48,6 +53,8 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 | --- | --- |
 | `--interval <ms>` | Sample interval. Default 1000. |
 | `--demo` | Use fake data. |
+| `--tree` | Start in the process tree. |
+| `--per-core` | Start with CPU as a share of one core. |
 | `--snapshot <file.svg>` | Write one frame as an SVG file and exit. |
 | `--size <COLSxROWS>` | Frame size for `--snapshot`. Default 160x45. |
 | `--help` | Show help. |

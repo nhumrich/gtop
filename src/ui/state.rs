@@ -1,7 +1,9 @@
 //! Input state: sort, filter, selection, scroll and modal prompts. Pure, so it needs no terminal.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
+use super::tree;
 use crate::sample::{Details, Process, Series, Snapshot};
 
 pub const INTERVALS_MS: [u32; 7] = [250, 500, 1000, 1500, 2000, 3000, 5000];
@@ -106,6 +108,12 @@ pub struct State {
     /// Sort keys whose columns show at the current width, in on-screen order.
     pub columns: Vec<SortKey>,
     pub pane: Option<Pane>,
+    /// Show processes as a parent and child tree.
+    pub tree: bool,
+    /// Show process CPU as a share of one core, so it can pass 100.
+    pub per_core: bool,
+    /// Folded branches, by pid and start time so a reused pid does not inherit the fold.
+    collapsed: HashMap<u32, u64>,
     refresh: bool,
     /// Last known row of the selection, used when its process disappears.
     anchor: usize,
@@ -126,32 +134,44 @@ impl State {
             page: 10,
             columns: SORT_ORDER.to_vec(),
             pane: None,
+            tree: false,
+            per_core: false,
+            collapsed: HashMap::new(),
             refresh: false,
             anchor: 0,
         }
     }
 
-    /// Filtered and sorted processes.
-    pub fn view<'a>(&self, snap: &'a Snapshot) -> Vec<&'a Process> {
+    fn compare(&self, a: &Process, b: &Process) -> std::cmp::Ordering {
+        let ord = match self.sort {
+            SortKey::Pid => a.pid.cmp(&b.pid),
+            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortKey::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
+            SortKey::User => a.user.cmp(&b.user),
+            SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
+            SortKey::Mem => a.memory.cmp(&b.memory),
+        };
+        let ord = if self.desc { ord.reverse() } else { ord };
+        ord.then(a.pid.cmp(&b.pid))
+    }
+
+    /// The rows on screen, in order: a sorted list, or a tree whose siblings follow the sort.
+    pub fn rows<'a>(&self, snap: &'a Snapshot) -> Vec<tree::Row<'a>> {
         let needle = self.filter.to_lowercase();
-        let mut rows: Vec<&Process> = snap
-            .processes
-            .iter()
-            .filter(|p| needle.is_empty() || matches_filter(p, &needle))
-            .collect();
-        rows.sort_by(|a, b| {
-            let ord = match self.sort {
-                SortKey::Pid => a.pid.cmp(&b.pid),
-                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortKey::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
-                SortKey::User => a.user.cmp(&b.user),
-                SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
-                SortKey::Mem => a.memory.cmp(&b.memory),
-            };
-            let ord = if self.desc { ord.reverse() } else { ord };
-            ord.then(a.pid.cmp(&b.pid))
-        });
-        rows
+        let mut all: Vec<&Process> = snap.processes.iter().collect();
+        if !self.tree {
+            all.retain(|p| needle.is_empty() || matches_filter(p, &needle));
+            all.sort_by(|a, b| self.compare(a, b));
+            return all.into_iter().map(tree::Row::flat).collect();
+        }
+        all.sort_by(|a, b| self.compare(a, b));
+        let is_match = |p: &Process| matches_filter(p, &needle);
+        tree::build(&all, (!needle.is_empty()).then_some(&is_match as &dyn Fn(&Process) -> bool), &self.collapsed)
+    }
+
+    /// Filtered and sorted processes, in the order of `rows`.
+    pub fn view<'a>(&self, snap: &'a Snapshot) -> Vec<&'a Process> {
+        self.rows(snap).into_iter().map(|r| r.p).collect()
     }
 
     /// Index of the selection in `view`, falling back to the last known row.
@@ -269,6 +289,43 @@ impl State {
         self.refresh = true;
     }
 
+    fn toggle_tree(&mut self, snap: &Snapshot) {
+        self.tree = !self.tree;
+        self.reconcile(snap);
+        if self.selected.is_some() {
+            self.ensure_visible(snap);
+        }
+    }
+
+    /// Folds or unfolds the selected branch. Folding a row with no children folds its parent.
+    fn fold(&mut self, snap: &Snapshot, fold: bool) {
+        if !self.tree || !self.filter.is_empty() {
+            return;
+        }
+        let rows = self.rows(snap);
+        let Some(row) = rows.get(self.selected_row(&rows)) else { return };
+        if !fold {
+            self.collapsed.remove(&row.p.pid);
+            return;
+        }
+        let target = if row.descendants > 0 && !row.collapsed {
+            Some(row.p)
+        } else {
+            row.up.and_then(|up| rows.iter().find(|r| r.p.pid == up)).map(|r| r.p)
+        };
+        if let Some(p) = target {
+            self.collapsed.insert(p.pid, p.start);
+            self.selected = Some(p.pid);
+        }
+    }
+
+    pub fn selected_row(&self, rows: &[tree::Row]) -> usize {
+        self.selected
+            .and_then(|pid| rows.iter().position(|r| r.p.pid == pid))
+            .unwrap_or(self.anchor)
+            .min(rows.len().saturating_sub(1))
+    }
+
     /// Moves the sort to the next or previous visible column, wrapping round.
     fn cycle_sort(&mut self, dir: isize) {
         let n = SORT_ORDER.len() as isize;
@@ -311,6 +368,10 @@ impl State {
             Input::Char('m') => self.sort_by_key(SortKey::Mem),
             Input::Char('p') => self.sort_by_key(SortKey::Pid),
             Input::Char('n') => self.sort_by_key(SortKey::Name),
+            Input::Char('t') => self.toggle_tree(snap),
+            Input::Char('i') => self.per_core = !self.per_core,
+            Input::Char('[') => self.fold(snap, true),
+            Input::Char(']') => self.fold(snap, false),
             Input::Char('/') => self.mode = Mode::Filter,
             Input::Char('x') => self.ask_kill(snap, false),
             Input::Char('X') => self.ask_kill(snap, true),
@@ -413,9 +474,35 @@ impl State {
         }
     }
 
+    /// A selection hidden inside a folded branch moves to the folded ancestor that shows.
+    fn select_visible_ancestor(&mut self, snap: &Snapshot, view: &[&Process]) {
+        let Some(pid) = self.selected.filter(|_| self.tree && !self.collapsed.is_empty()) else { return };
+        if view.iter().any(|p| p.pid == pid) {
+            return;
+        }
+        let parents: HashMap<u32, Option<u32>> = snap.processes.iter().map(|p| (p.pid, p.parent)).collect();
+        let (mut cur, mut steps) = (pid, 0);
+        while let Some(Some(up)) = parents.get(&cur).copied() {
+            if steps > parents.len() {
+                break;
+            }
+            if view.iter().any(|p| p.pid == up) {
+                self.selected = Some(up);
+                return;
+            }
+            cur = up;
+            steps += 1;
+        }
+    }
+
     /// Keeps the selection on a real row and the scroll inside the list.
     fn reconcile(&mut self, snap: &Snapshot) {
+        if !self.collapsed.is_empty() {
+            let live: HashMap<u32, u64> = snap.processes.iter().map(|p| (p.pid, p.start)).collect();
+            self.collapsed.retain(|pid, start| live.get(pid) == Some(start));
+        }
         let view = self.view(snap);
+        self.select_visible_ancestor(snap, &view);
         match view.is_empty() {
             true => {
                 self.selected = None;
@@ -905,5 +992,163 @@ mod tests {
         st.update(Input::Enter, &s);
         st.set_details(30, None);
         assert!(st.pane.is_none());
+    }
+
+    fn family() -> Snapshot {
+        let mut list = vec![
+            proc(1, "init", 1.0, 100),
+            proc(2, "shell", 5.0, 200),
+            proc(3, "editor", 2.0, 900),
+            proc(4, "build", 9.0, 300),
+            proc(5, "other", 3.0, 50),
+        ];
+        for (p, parent) in list.iter_mut().zip([None, Some(1), Some(2), Some(2), None]) {
+            p.parent = parent;
+            p.start = u64::from(p.pid) * 10;
+        }
+        snap(list)
+    }
+
+    fn treed() -> State {
+        let mut st = State::new(1000);
+        st.tree = true;
+        st
+    }
+
+    #[test]
+    fn t_toggles_tree_and_keeps_the_selection() {
+        let s = family();
+        let mut st = State::new(1000);
+        st.update(Input::Char('3'), &s);
+        st.update(Input::Click(Hit::Row(4)), &s);
+        st.update(Input::Char('t'), &s);
+        assert!(st.tree);
+        assert_eq!(pids(&st, &s), [1, 2, 3, 4, 5]);
+        assert_eq!(st.selected, Some(4));
+        st.update(Input::Char('t'), &s);
+        assert!(!st.tree);
+        assert_eq!(st.selected, Some(4));
+    }
+
+    #[test]
+    fn tree_siblings_follow_the_sort_and_arrows_re_sort() {
+        let s = family();
+        let mut st = treed();
+        st.update(Input::Char('c'), &s);
+        assert_eq!(pids(&st, &s), [5, 1, 2, 4, 3], "cpu desc: roots 5 (3.0) then 1 (1.0); under 2 build before editor");
+        st.update(Input::Char('p'), &s);
+        assert_eq!(pids(&st, &s), [1, 2, 3, 4, 5]);
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Name);
+        assert_eq!(pids(&st, &s), [1, 2, 4, 3, 5], "by name: build before editor");
+    }
+
+    #[test]
+    fn brackets_fold_and_unfold_the_selected_branch() {
+        let s = family();
+        let mut st = treed();
+        st.update(Input::Char('p'), &s);
+        st.update(Input::Click(Hit::Row(2)), &s);
+        st.update(Input::Char('['), &s);
+        assert_eq!(pids(&st, &s), [1, 2, 5]);
+        assert_eq!(st.selected, Some(2));
+        st.update(Input::Char(']'), &s);
+        assert_eq!(pids(&st, &s), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn folding_a_leaf_folds_its_parent_and_selects_it() {
+        let s = family();
+        let mut st = treed();
+        st.update(Input::Char('p'), &s);
+        st.update(Input::Click(Hit::Row(4)), &s);
+        st.update(Input::Char('['), &s);
+        assert_eq!(pids(&st, &s), [1, 2, 5]);
+        assert_eq!(st.selected, Some(2));
+    }
+
+    #[test]
+    fn selection_hidden_by_a_fold_moves_to_the_folded_ancestor() {
+        let s = family();
+        let mut st = treed();
+        st.update(Input::Char('p'), &s);
+        st.update(Input::Click(Hit::Row(1)), &s);
+        st.update(Input::Char('['), &s);
+        st.update(Input::Char(']'), &s);
+        st.update(Input::Click(Hit::Row(3)), &s);
+        st.update(Input::Click(Hit::Row(1)), &s);
+        st.update(Input::Char('['), &s);
+        assert_eq!(pids(&st, &s), [1, 5]);
+        st.selected = Some(3);
+        st.update(Input::Tick, &s);
+        assert_eq!(st.selected, Some(1));
+    }
+
+    #[test]
+    fn folds_drop_when_the_process_exits_or_the_pid_is_reused() {
+        let mut s = family();
+        let mut st = treed();
+        st.update(Input::Char('p'), &s);
+        st.update(Input::Click(Hit::Row(2)), &s);
+        st.update(Input::Char('['), &s);
+        s.processes[1].start += 1;
+        st.update(Input::Tick, &s);
+        assert_eq!(pids(&st, &s), [1, 2, 3, 4, 5], "a new process on the pid starts unfolded");
+        s.processes[1].start -= 1;
+        assert_eq!(pids(&st, &s), [1, 2, 3, 4, 5], "and the old fold is gone for good");
+    }
+
+    #[test]
+    fn filter_shows_matches_inside_folded_branches() {
+        let s = family();
+        let mut st = treed();
+        st.update(Input::Char('p'), &s);
+        st.update(Input::Click(Hit::Row(2)), &s);
+        st.update(Input::Char('['), &s);
+        st.update(Input::Char('/'), &s);
+        for c in "editor".chars() {
+            st.update(Input::Char(c), &s);
+        }
+        assert_eq!(pids(&st, &s), [1, 2, 3]);
+        let rows = st.rows(&s);
+        assert!(rows[0].dim && rows[1].dim && !rows[2].dim);
+    }
+
+    #[test]
+    fn enter_and_kill_act_on_the_tree_row() {
+        let s = family();
+        let mut st = treed();
+        st.update(Input::Char('p'), &s);
+        st.update(Input::Click(Hit::Row(2)), &s);
+        st.update(Input::Down, &s);
+        assert_eq!(st.selected, Some(3));
+        st.update(Input::Enter, &s);
+        assert_eq!(st.pane.as_ref().map(|p| p.pid), Some(3));
+        st.update(Input::Esc, &s);
+        st.update(Input::Char('X'), &s);
+        assert!(matches!(st.mode, Mode::Confirm { pid: 3, .. }));
+        assert_eq!(st.update(Input::Char('y'), &s), Action::Kill { pid: 3, name: "editor".into(), force: true });
+    }
+
+    #[test]
+    fn i_toggles_per_core_and_keys_do_nothing_in_the_filter() {
+        let s = family();
+        let mut st = State::new(1000);
+        st.update(Input::Char('i'), &s);
+        assert!(st.per_core);
+        st.update(Input::Char('/'), &s);
+        st.update(Input::Char('t'), &s);
+        st.update(Input::Char('i'), &s);
+        assert!(st.per_core && !st.tree);
+        assert_eq!(st.filter, "ti");
+    }
+
+    #[test]
+    fn brackets_do_nothing_in_list_mode() {
+        let s = family();
+        let mut st = State::new(1000);
+        st.update(Input::Click(Hit::Row(2)), &s);
+        st.update(Input::Char('['), &s);
+        assert_eq!(pids(&st, &s).len(), 5);
     }
 }

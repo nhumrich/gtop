@@ -356,6 +356,7 @@ impl Collector {
                 processes.push(Process {
                     pid: process.pid().as_u32(),
                     parent: process.parent().map(Pid::as_u32),
+                    start: process.start_time(),
                     command: if command.is_empty() {
                         name.clone()
                     } else {
