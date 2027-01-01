@@ -108,10 +108,10 @@ impl Source {
         }
     }
 
-    fn kill(&self, pid: u32, name: &str, force: bool) -> Result<(), String> {
+    fn kill(&self, pid: u32, start: u64, force: bool) -> Result<(), String> {
         match self {
             Self::Demo(_) => Ok(()),
-            Self::Live(_) => collect::kill(pid, name, force),
+            Self::Live(_) => collect::kill(pid, start, force),
         }
     }
 }
@@ -333,9 +333,9 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
         match action {
             Action::None => {}
             Action::Quit => return Ok(()),
-            Action::Kill { pid, name, force } => {
+            Action::Kill { pid, start, name, force } => {
                 let signal = if force { "KILL" } else { "TERM" };
-                let (text, ok) = match src.kill(pid, &name, force) {
+                let (text, ok) = match src.kill(pid, start, force) {
                     Ok(()) => (format!("sent {signal} to {} ({pid})", ui::format::clean(&name)), true),
                     Err(e) => (e, false),
                 };

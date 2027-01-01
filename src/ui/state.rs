@@ -77,7 +77,7 @@ pub enum Input {
 pub enum Action {
     None,
     Quit,
-    Kill { pid: u32, name: String, force: bool },
+    Kill { pid: u32, start: u64, name: String, force: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub enum Mode {
     Normal,
     Filter,
     /// Holds the pid and name from the moment the prompt opened.
-    Confirm { pid: u32, name: String, force: bool },
+    Confirm { pid: u32, start: u64, name: String, force: bool },
     Help,
 }
 
@@ -277,7 +277,7 @@ impl State {
         let action = match self.mode.clone() {
             Mode::Normal => self.normal(input, snap),
             Mode::Filter => self.filtering(input, snap),
-            Mode::Confirm { pid, name, force } => self.confirm(input, pid, name, force),
+            Mode::Confirm { pid, start, name, force } => self.confirm(input, pid, start, name, force),
             Mode::Help => match input {
                 Input::Ctrl('c') => Action::Quit,
                 Input::Tick | Input::Wheel(_) | Input::Click(_) => Action::None,
@@ -450,12 +450,12 @@ impl State {
         Action::None
     }
 
-    fn confirm(&mut self, input: Input, pid: u32, name: String, force: bool) -> Action {
+    fn confirm(&mut self, input: Input, pid: u32, start: u64, name: String, force: bool) -> Action {
         match input {
             Input::Ctrl('c') => Action::Quit,
             Input::Char('y' | 'Y') | Input::Enter => {
                 self.mode = Mode::Normal;
-                Action::Kill { pid, name, force }
+                Action::Kill { pid, start, name, force }
             }
             Input::Tick | Input::Wheel(_) | Input::Click(_) => Action::None,
             _ => {
@@ -468,7 +468,7 @@ impl State {
     fn ask_kill(&mut self, snap: &Snapshot, force: bool) {
         let view = self.view(snap);
         if let Some(p) = view.get(self.selected_index(&view)) {
-            self.mode = Mode::Confirm { pid: p.pid, name: p.name.clone(), force };
+            self.mode = Mode::Confirm { pid: p.pid, start: p.start, name: p.name.clone(), force };
         }
     }
 
@@ -758,12 +758,12 @@ mod tests {
         let mut st = by_cpu();
         st.update(Input::Down, &s);
         st.update(Input::Char('x'), &s);
-        assert_eq!(st.mode, Mode::Confirm { pid: 30, name: "charlie".into(), force: false });
+        assert_eq!(st.mode, Mode::Confirm { pid: 30, start: 0, name: "charlie".into(), force: false });
         s.processes[2].name = "other".into();
         s.processes.retain(|p| p.pid != 30);
         st.update(Input::Tick, &s);
         let action = st.update(Input::Char('y'), &s);
-        assert_eq!(action, Action::Kill { pid: 30, name: "charlie".into(), force: false });
+        assert_eq!(action, Action::Kill { pid: 30, start: 0, name: "charlie".into(), force: false });
         assert_eq!(st.mode, Mode::Normal);
     }
 
@@ -1174,7 +1174,7 @@ mod tests {
         st.update(Input::Esc, &s);
         st.update(Input::Char('X'), &s);
         assert!(matches!(st.mode, Mode::Confirm { pid: 3, .. }));
-        assert_eq!(st.update(Input::Char('y'), &s), Action::Kill { pid: 3, name: "editor".into(), force: true });
+        assert_eq!(st.update(Input::Char('y'), &s), Action::Kill { pid: 3, start: 30, name: "editor".into(), force: true });
     }
 
     #[test]

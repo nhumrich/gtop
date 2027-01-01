@@ -78,7 +78,7 @@ pub fn render(snap: &Snapshot, state: &State, size: (u16, u16), cell: (u32, u32)
     let screen = Rect::new(0, 0, cols, rows);
     match &state.mode {
         Mode::Help => panels::help(&mut cv, screen),
-        Mode::Confirm { pid, name, force } => panels::confirm(&mut cv, screen, *pid, name, *force),
+        Mode::Confirm { pid, name, force, .. } => panels::confirm(&mut cv, screen, *pid, name, *force),
         _ => {}
     }
     Scene { pixmap: cv.pm, text: cv.runs, hits: cv.hits, cols, rows, cell, table_rows }
@@ -304,7 +304,7 @@ mod tests {
         for mode in [
             Mode::Help,
             Mode::Filter,
-            Mode::Confirm { pid: 42, name: "evil\x1bname".into(), force: true },
+            Mode::Confirm { pid: 42, start: 0, name: "evil\x1bname".into(), force: true },
         ] {
             for (cols, rows) in [(1, 1), (5, 3), (20, 8), (30, 10), (80, 24), (70, 50), (200, 60)] {
                 let mut state = State::new(1000);

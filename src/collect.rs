@@ -318,10 +318,11 @@ impl Collector {
         self.disk_prev = totals;
     }
 
-    /// Refreshes every shard in parallel and returns the pids each shard owns now.
-    fn refresh_shards(&mut self) -> (Vec<Vec<Pid>>, HashMap<u32, u32>) {
+    /// Refreshes every shard in parallel. Returns the pids each shard owns now, and each process's
+    /// thread count and current name read from `/proc/<pid>/stat`.
+    fn refresh_shards(&mut self) -> (Vec<Vec<Pid>>, Stats) {
         let owned = shard_pids(&list_pids(), self.shards.len());
-        let mut threads: HashMap<u32, u32> = HashMap::new();
+        let mut stats = Stats::new();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for (shard, pids) in self.shards.iter_mut().zip(&owned) {
@@ -336,28 +337,32 @@ impl Collector {
                         true,
                         process_refresh_kind(),
                     );
-                    // sysinfo keeps the count private unless it loads every task, which costs far more.
+                    // sysinfo keeps the thread count private unless it loads every task, which costs far
+                    // more. It also keeps the name from the first time it saw the process.
                     pids.iter()
                         .filter_map(|pid| {
-                            let text = fs::read_to_string(format!("/proc/{}/stat", pid.as_u32())).ok()?;
-                            Some((pid.as_u32(), parse_stat_threads(&text)?))
+                            let bytes = fs::read(format!("/proc/{}/stat", pid.as_u32())).ok()?;
+                            let text = String::from_utf8_lossy(&bytes);
+                            let fields = parse_stat(&text)?;
+                            Some((pid.as_u32(), (fields.threads, fields.comm.to_owned())))
                         })
-                        .collect::<Vec<(u32, u32)>>()
+                        .collect::<Vec<_>>()
                 }));
             }
             for handle in handles {
-                threads.extend(handle.join().unwrap_or_default());
+                stats.extend(handle.join().unwrap_or_default());
             }
         });
-        (owned, threads)
+        (owned, stats)
     }
 
     fn sample_processes(&mut self) {
-        let (owned, threads) = self.refresh_shards();
+        let (owned, stats) = self.refresh_shards();
         let mut processes: Vec<Process> = Vec::new();
         for (shard, pids) in self.shards.iter().zip(&owned) {
             for process in pids.iter().filter_map(|pid| shard.process(*pid)) {
-                let name = process.name().to_string_lossy().into_owned();
+                let stat = stats.get(&process.pid().as_u32());
+                let name = stat.map_or_else(|| process.name().to_string_lossy().into_owned(), |s| s.1.clone());
                 let command = process
                     .cmd()
                     .iter()
@@ -383,7 +388,7 @@ impl Collector {
                     }),
                     cpu: process_cpu_share(process.cpu_usage(), self.cores),
                     memory: process.memory(),
-                    threads: threads.get(&process.pid().as_u32()).copied().unwrap_or(0),
+                    threads: stat.map_or(0, |s| s.0),
                 });
             }
         }
@@ -448,18 +453,21 @@ impl Default for Collector {
     }
 }
 
-/// Sends TERM, or KILL when `force`. `name` guards against a pid that the kernel gave to a new process.
-pub fn kill(pid: u32, name: &str, force: bool) -> Result<(), String> {
+/// Sends TERM, or KILL when `force`. `start` (from the row) guards against a pid that the kernel gave to a
+/// new process. The name is no guard: a process can change it.
+pub fn kill(pid: u32, start: u64, force: bool) -> Result<(), String> {
     if pid <= 1 {
         return Err(format!("refusing to signal pid {pid}"));
     }
     let raw = i32::try_from(pid).map_err(|_| format!("invalid pid {pid}"))?;
     let target = rustix::process::Pid::from_raw(raw).ok_or_else(|| format!("invalid pid {pid}"))?;
 
-    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
         .map_err(|err| format!("process {pid} is gone: {err}"))?;
-    if !comm_matches(comm.trim_end_matches('\n'), name) {
-        return Err(format!("pid {pid} is no longer {name}"));
+    let boot = System::boot_time().map_err(|err| format!("cannot read the boot time: {err}"))?;
+    let ticks = rustix::param::clock_ticks_per_second();
+    if !same_process(&stat, start, ticks, boot) {
+        return Err(format!("pid {pid} is no longer the process you chose"));
     }
 
     let signal = if force {
@@ -487,12 +495,30 @@ struct StatusInfo {
     rss_kib: u64,
 }
 
-/// The thread count, field 20 of `/proc/<pid>/stat`. The name in field 2 can hold spaces and
-/// parentheses, so count fields after the last `)`.
-fn parse_stat_threads(text: &str) -> Option<u32> {
-    let rest = &text[text.rfind(')')? + 1..];
+/// Thread count and current name by pid.
+type Stats = HashMap<u32, (u32, String)>;
+
+struct StatFields<'a> {
+    comm: &'a str,
+    threads: u32,
+}
+
+/// The name (field 2) and thread count (field 20) of `/proc/<pid>/stat`. The name can hold spaces and
+/// parentheses, so it runs from the first `(` to the last `)` and the other fields follow it.
+fn parse_stat(text: &str) -> Option<StatFields<'_>> {
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    let comm = text.get(open + 1..close)?;
     // After the name: state is field 3, so field 20 is the 18th token.
-    rest.split_ascii_whitespace().nth(17)?.parse().ok()
+    let threads = text[close + 1..].split_ascii_whitespace().nth(17)?.parse().ok()?;
+    Some(StatFields { comm, threads })
+}
+
+/// True when `stat` (from `/proc/<pid>/stat`) is the process that started at `start`, in the seconds
+/// sysinfo reports: field 22 in ticks, divided by the tick rate, plus the boot time. The name is not part
+/// of the identity, because a process can change it.
+fn same_process(stat: &str, start: u64, ticks_per_sec: u64, boot_time: u64) -> bool {
+    parse_stat_start(stat).is_some_and(|ticks| ticks / ticks_per_sec.max(1) + boot_time == start)
 }
 
 /// Reads `/proc/<pid>/status`. Missing lines leave the field empty.
@@ -790,11 +816,6 @@ fn is_cpu_sensor(chip: &str, label: &str) -> bool {
     (chip == "k10temp" && label == "Tctl") || (chip == "coretemp" && label.starts_with("Package"))
 }
 
-fn comm_matches(comm: &str, name: &str) -> bool {
-    // The kernel cuts comm to 15 bytes, so a longer name only has to start with it.
-    comm == name || (comm.len() >= 15 && name.starts_with(comm))
-}
-
 // ---- sysfs access ----
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -1059,23 +1080,56 @@ mod tests {
     }
 
     #[test]
-    fn comm_is_matched_with_truncation() {
-        assert!(comm_matches("firefox", "firefox"));
-        assert!(!comm_matches("bash", "firefox"));
-        assert!(comm_matches("a-very-long-nam", "a-very-long-name-here"));
-        assert!(!comm_matches("short", "short-and-longer"));
-    }
-
-    #[test]
     fn kill_refuses_pid_zero_and_one() {
-        assert!(kill(0, "x", false).is_err());
-        assert!(kill(1, "systemd", true).is_err());
+        assert!(kill(0, 0, false).is_err());
+        assert!(kill(1, 0, true).is_err());
     }
 
     #[test]
-    fn kill_refuses_name_mismatch() {
-        let err = kill(std::process::id(), "definitely-not-this", false).unwrap_err();
+    fn identity_is_pid_plus_start_time_not_the_name() {
+        let tail = "S 1 2 3 0 -1 4 5 6 7 8 9 10 11 12 13 14 15 500 5000 100";
+        let stat = format!("7 (renamed (odd) name) {tail}");
+        // 5000 ticks at 100 per second is 50 s after boot.
+        assert!(same_process(&stat, 1_050, 100, 1_000));
+        assert!(!same_process(&stat, 1_051 + 5, 100, 1_000));
+        assert!(!same_process("7 (x", 1_050, 100, 1_000));
+    }
+
+    #[test]
+    fn kill_refuses_a_wrong_start_time_without_signalling() {
+        let err = kill(std::process::id(), 1, false).unwrap_err();
         assert!(err.contains("no longer"), "{err}");
+    }
+
+    #[test]
+    fn a_renamed_process_shows_its_current_name() {
+        let script = "import ctypes,sys\nl=ctypes.CDLL(None)\nl.prctl(15,b'oldname',0,0,0)\nprint('a',flush=True)\nsys.stdin.readline()\nl.prctl(15,b'newname',0,0,0)\nprint('b',flush=True)\nsys.stdin.readline()\n";
+        let Ok(mut child) = std::process::Command::new("python3")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let pid = child.id();
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut out = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        let name_of = |c: &mut Collector| {
+            c.sample().processes.iter().find(|p| p.pid == pid).map(|p| p.name.clone())
+        };
+        let mut c = Collector::new();
+        std::io::BufRead::read_line(&mut out, &mut line).expect("ready");
+        let before = name_of(&mut c);
+        std::io::Write::write_all(&mut stdin, b"go\n").expect("go");
+        line.clear();
+        std::io::BufRead::read_line(&mut out, &mut line).expect("renamed");
+        let after = name_of(&mut c);
+        drop(stdin);
+        let _ = child.wait();
+        assert_eq!(before.as_deref(), Some("oldname"));
+        assert_eq!(after.as_deref(), Some("newname"));
     }
 
     #[test]
@@ -1139,13 +1193,15 @@ mod tests {
     }
 
     #[test]
-    fn stat_threads_survive_odd_names() {
+    fn stat_fields_survive_odd_names() {
         let tail = "S 1 2 3 0 -1 4 5 6 7 8 9 10 11 12 13 14 15 42 0 100";
-        assert_eq!(parse_stat_threads(&format!("7 (bash) {tail}")), Some(15));
-        assert_eq!(parse_stat_threads(&format!("7 (a b) c) ) {tail}")), Some(15));
-        assert_eq!(parse_stat_threads("7 (x"), None);
-        assert_eq!(parse_stat_threads("7 (x) S 1 2"), None);
-        assert_eq!(parse_stat_threads(""), None);
+        let fields = |text: &str| parse_stat(text).map(|s| (s.comm.to_owned(), s.threads));
+        assert_eq!(fields(&format!("7 (bash) {tail}")), Some(("bash".to_owned(), 15)));
+        assert_eq!(fields(&format!("7 (a b) c) ) {tail}")), Some(("a b) c) ".to_owned(), 15)));
+        assert_eq!(fields(&format!("7 (GameThread) {tail}")), Some(("GameThread".to_owned(), 15)));
+        assert_eq!(fields("7 (x"), None);
+        assert_eq!(fields("7 (x) S 1 2"), None);
+        assert_eq!(fields(""), None);
     }
 
     #[test]
