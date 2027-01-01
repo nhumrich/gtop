@@ -58,3 +58,41 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  aur:
+    needs: release
+    # An AUR version cannot contain a hyphen, so tags such as v1.0.0-rc1 stay on GitHub.
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm git openssh
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Update and build the package
+        # makepkg refuses to run as root.
+        run: |
+          useradd -m builder
+          install -Dm755 .github/scripts/aur-update.sh /home/builder/aur-update.sh
+          install -Dm644 -t /home/builder/dist dist/*.sha256
+          chown -R builder: /home/builder
+          runuser -u builder -- env HOME=/home/builder bash -euc '
+            cd ~
+            git config --global user.name "$1"
+            git config --global user.email "$1@users.noreply.github.com"
+            git clone https://aur.archlinux.org/otop-bin.git
+            ./aur-update.sh "${2#v}" dist otop-bin
+          ' _ "$GITHUB_REPOSITORY_OWNER" "$GITHUB_REF_NAME"
+      - name: Push to the AUR
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          install -dm700 /root/.ssh
+          (umask 077; printf '%s\n' "$AUR_SSH_KEY" > /root/.ssh/aur)
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > /root/.ssh/aur_hosts
+          git config --global --add safe.directory /home/builder/otop-bin
+          GIT_SSH_COMMAND='ssh -i /root/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/aur_hosts' \
+            git -C /home/builder/otop-bin push ssh://aur@aur.archlinux.org/otop-bin.git HEAD:master
