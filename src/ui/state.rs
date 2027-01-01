@@ -22,7 +22,7 @@ pub enum SortKey {
 
 impl SortKey {
     /// Numbers read best largest first, text smallest first.
-    fn default_desc(self) -> bool {
+    pub fn default_desc(self) -> bool {
         matches!(self, Self::Cpu | Self::Mem)
     }
 }

@@ -1,4 +1,5 @@
 mod collect;
+mod config;
 mod sample;
 mod ui;
 
@@ -17,6 +18,9 @@ Usage: gtop [options]
 
 Options:
   --interval <ms>        sample interval, 250 to 5000 (default 1000)
+  --config <file>        read settings from this file
+                         (default: $XDG_CONFIG_HOME/gtop/config.toml
+                          or ~/.config/gtop/config.toml)
   --demo                 use fake data
   --snapshot <file.svg>  write one frame as SVG and exit
   --size <COLSxROWS>     size for --snapshot (default 160x45)
@@ -26,10 +30,14 @@ Options:
   --help                 show this help
   --version              show the version
 
+Settings file keys: sort, reverse, interval, tree, per_core.
+Flags override the file.
+
 Press ? in the app for the keys.";
 
 struct Args {
-    interval: u32,
+    interval: Option<u32>,
+    config: Option<String>,
     demo: bool,
     snapshot: Option<String>,
     size: (u16, u16),
@@ -44,7 +52,7 @@ enum Parsed {
 }
 
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let mut out = Args { interval: 1000, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, per_core: false };
+    let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, per_core: false };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -58,7 +66,10 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--interval" => {
                 let v = value("--interval")?;
                 let ms: u32 = v.parse().map_err(|_| format!("bad interval: {v}"))?;
-                out.interval = ms.clamp(250, 5000);
+                out.interval = Some(ms.clamp(250, 5000));
+            }
+            "--config" => {
+                out.config = Some(value("--config")?);
             }
             "--snapshot" => out.snapshot = Some(value("--snapshot")?),
             "--size" => {
@@ -119,9 +130,12 @@ fn main() -> ExitCode {
             println!("{text}");
             Ok(())
         }
-        Parsed::Run(args) => match &args.snapshot {
-            Some(path) => write_snapshot(&args, path),
-            None => run(&args),
+        Parsed::Run(args) => match settings(&args) {
+            Ok(config) => match &args.snapshot {
+                Some(path) => write_snapshot(&args, &config, path),
+                None => run(&args, &config),
+            },
+            Err(e) => Err(e),
         },
     };
     match result {
@@ -133,6 +147,27 @@ fn main() -> ExitCode {
     }
 }
 
+/// Reads the settings file before the screen changes, so an error prints to a normal terminal.
+fn settings(args: &Args) -> Result<config::Config, String> {
+    let env = |name| std::env::var(name).ok();
+    match &args.config {
+        Some(path) => config::load(std::path::Path::new(path), true),
+        None => match config::default_path(env("XDG_CONFIG_HOME").as_deref(), env("HOME").as_deref()) {
+            Some(path) => config::load(&path, false),
+            None => Ok(config::Config::default()),
+        },
+    }
+}
+
+/// File first, then flags, so a flag wins.
+fn initial_state(args: &Args, config: &config::Config) -> State {
+    let mut state = State::new(args.interval.or(config.interval).unwrap_or(1000));
+    config::apply(config, &mut state);
+    state.tree |= args.tree;
+    state.per_core |= args.per_core;
+    state
+}
+
 fn source(args: &Args) -> Source {
     if args.demo {
         Source::Demo(ui::demo::Demo::new())
@@ -141,14 +176,12 @@ fn source(args: &Args) -> Source {
     }
 }
 
-fn write_snapshot(args: &Args, path: &str) -> Result<(), String> {
+fn write_snapshot(args: &Args, config: &config::Config, path: &str) -> Result<(), String> {
     let mut src = source(args);
     src.sample();
     std::thread::sleep(WARM_UP);
     let snap = src.sample().clone();
-    let mut state = State::new(args.interval);
-    state.tree = args.tree;
-    state.per_core = args.per_core;
+    let mut state = initial_state(args, config);
     if args.details {
         state.update(Input::Enter, &snap);
         service(&mut src, &mut state);
@@ -213,19 +246,19 @@ fn input_from_key(key: &tgk::term::KeyEvent) -> Option<Input> {
     }
 }
 
-fn run(args: &Args) -> Result<(), String> {
+fn run(args: &Args, config: &config::Config) -> Result<(), String> {
     // Ctrl+C must reach the app, so it stops being copy-or-quit.
     let shortcuts = tgk::Shortcuts { copy: None, ..tgk::Shortcuts::default() };
     let options = tgk::Options::default()
         .dynamic_resolution(tgk::DynamicResolution::Off)
         .shortcuts(shortcuts);
     let mut app = tgk::App::open(options).map_err(|e| e.to_string())?;
-    let result = event_loop(&mut app, args);
+    let result = event_loop(&mut app, args, config);
     let closed = app.close().map_err(|e| e.to_string());
     result.and(closed)
 }
 
-fn event_loop(app: &mut tgk::App, args: &Args) -> Result<(), String> {
+fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Result<(), String> {
     let err = |e: tgk::AppError| e.to_string();
     let surface = app
         .add_surface(
@@ -236,9 +269,7 @@ fn event_loop(app: &mut tgk::App, args: &Args) -> Result<(), String> {
         .map_err(err)?;
     let mut src = source(args);
     let mut snap = src.sample().clone();
-    let mut state = State::new(args.interval);
-    state.tree = args.tree;
-    state.per_core = args.per_core;
+    let mut state = initial_state(args, config);
     let mut next_sample = Instant::now() + WARM_UP;
     let mut scene: Option<ui::Scene> = None;
     app.request_redraw(surface).map_err(err)?;
@@ -378,8 +409,30 @@ mod tests {
             panic!("should parse");
         };
         assert!(a.demo);
-        assert_eq!(a.interval, 250);
+        assert_eq!(a.interval, Some(250));
         assert_eq!(a.size, (80, 24));
+    }
+
+    fn run_args(list: &[&str]) -> Args {
+        match parse_args(&args(list)) {
+            Ok(Parsed::Run(a)) => a,
+            _ => panic!("should parse"),
+        }
+    }
+
+    #[test]
+    fn config_flag_takes_a_path() {
+        assert_eq!(run_args(&["--config", "/tmp/c.toml"]).config.as_deref(), Some("/tmp/c.toml"));
+        assert!(parse_args(&args(&["--config"])).is_err());
+    }
+
+    #[test]
+    fn flags_override_the_file() {
+        let file = config::Config { interval: Some(2000), tree: true, per_core: false, ..config::Config::default() };
+        let s = initial_state(&run_args(&[]), &file);
+        assert_eq!((s.interval_ms, s.tree, s.per_core), (2000, true, false));
+        let s = initial_state(&run_args(&["--interval", "500", "--per-core"]), &file);
+        assert_eq!((s.interval_ms, s.per_core), (500, true));
     }
 
     #[test]

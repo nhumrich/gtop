@@ -52,6 +52,7 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 | Flag | Meaning |
 | --- | --- |
 | `--interval <ms>` | Sample interval. Default 1000. |
+| `--config <file>` | Read settings from this file. An error if the file is missing. |
 | `--demo` | Use fake data. |
 | `--tree` | Start in the process tree. |
 | `--per-core` | Start with CPU as a share of one core. |
@@ -59,3 +60,15 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 | `--size <COLSxROWS>` | Frame size for `--snapshot`. Default 160x45. |
 | `--help` | Show help. |
 | `--version` | Show the version. |
+
+## Settings file
+
+gtop reads `$XDG_CONFIG_HOME/gtop/config.toml`. If `XDG_CONFIG_HOME` is not set, it reads `~/.config/gtop/config.toml`. Use `--config <file>` to read another file. A missing default file is fine. gtop never writes the file. `--demo` and `--snapshot` read it too.
+
+    sort = "mem"       # cpu, mem, pid, name or user
+    reverse = false    # true reverses the normal direction of that sort
+    interval = 1000    # 250 to 5000, in milliseconds
+    tree = false       # start in the process tree
+    per_core = false   # show process CPU as a share of one core
+
+Flags override the file. An unknown key or a bad value prints the file, the key and the reason, and gtop exits with a non-zero code before it draws anything.
