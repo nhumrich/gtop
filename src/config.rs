@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ui::state::{SortKey, State};
 
-const SORT_NAMES: &str = "cpu, cpu-direct, mem, pid, name, user or threads";
+const SORT_NAMES: &str = "cpu, cpu-direct, mem, pid, name, user, threads or command";
 
 pub const KEYS: [&str; 5] = ["sort", "reverse", "interval", "tree", "per_core"];
 
@@ -77,6 +77,7 @@ fn sort_key(name: &str) -> Option<SortKey> {
         "name" => Some(SortKey::Name),
         "user" => Some(SortKey::User),
         "threads" => Some(SortKey::Threads),
+        "command" => Some(SortKey::Command),
         _ => None,
     }
 }
@@ -127,6 +128,12 @@ mod tests {
         apply(&p("sort = \"mem\"").unwrap(), &mut s);
         assert!(s.cpu_lazy, "other sorts keep the default");
         assert!(p("sort = \"x\"").unwrap_err().contains("cpu-direct"));
+    }
+
+    #[test]
+    fn command_is_a_sort_name() {
+        assert_eq!(p("sort = \"command\"").unwrap().sort, Some(SortKey::Command));
+        assert!(p("sort = \"x\"").unwrap_err().contains("command"));
     }
 
     #[test]

@@ -510,7 +510,7 @@ struct Column {
 
 /// Sort keys whose columns show at this text width, in on-screen order.
 pub fn sortable(width: u16) -> Vec<SortKey> {
-    columns(width).iter().map(|c| c.key).filter(|k| *k != SortKey::Command).collect()
+    columns(width).iter().map(|c| c.key).collect()
 }
 
 fn columns(width: u16) -> Vec<Column> {
@@ -615,9 +615,7 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         let (x, _) = (at, 0);
         cv.put(x, head, &label, style);
         let hit_w = if col.key == SortKey::Cpu { col.width } else { col.width.max(w) };
-        if col.key != SortKey::Command {
-            cv.hits.push((Rect::new(c.col + col.col, head, hit_w, 1), Hit::Header(col.key)));
-        }
+        cv.hits.push((Rect::new(c.col + col.col, head, hit_w, 1), Hit::Header(col.key)));
     }
 
     let page = usize::from(c.rows.saturating_sub(2 + fit.rows));

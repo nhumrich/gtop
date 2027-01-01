@@ -161,6 +161,15 @@ mod tests {
     }
 
     #[test]
+    fn command_header_is_clickable_and_sortable_when_shown() {
+        let snap = demo::snapshot();
+        let scene = render(&snap, &State::new(1000), (160, 40), (10, 20), &Theme::new(None, None));
+        assert!(scene.hits.iter().any(|(_, h)| *h == state::Hit::Header(state::SortKey::Command)));
+        assert!(panels::sortable(114).contains(&state::SortKey::Command));
+        assert!(!panels::sortable(60).contains(&state::SortKey::Command));
+    }
+
+    #[test]
     fn thr_column_shows_only_when_the_table_is_wide_enough() {
         let snap = demo::snapshot();
         let shows = |cols: u16| {

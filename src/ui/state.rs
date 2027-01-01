@@ -31,8 +31,8 @@ impl SortKey {
 }
 
 /// Sort keys in on-screen column order.
-pub const SORT_ORDER: [SortKey; 6] =
-    [SortKey::Pid, SortKey::Name, SortKey::User, SortKey::Threads, SortKey::Cpu, SortKey::Mem];
+pub const SORT_ORDER: [SortKey; 7] =
+    [SortKey::Pid, SortKey::Name, SortKey::Command, SortKey::User, SortKey::Threads, SortKey::Cpu, SortKey::Mem];
 
 /// The open detail pane. It belongs to one pid, not to the selection.
 #[derive(Debug, Clone, Default)]
@@ -844,12 +844,14 @@ mod tests {
         st.update(Input::Right, &s);
         assert_eq!((st.sort, st.desc), (SortKey::Name, false));
         st.update(Input::Right, &s);
+        assert_eq!((st.sort, st.desc), (SortKey::Command, false));
+        st.update(Input::Right, &s);
         assert_eq!(st.sort, SortKey::User);
         st.update(Input::Right, &s);
         assert_eq!((st.sort, st.desc), (SortKey::Threads, true));
         st.update(Input::Right, &s);
         assert_eq!((st.sort, st.desc), (SortKey::Cpu, true));
-        for _ in 0..4 {
+        for _ in 0..5 {
             st.update(Input::Left, &s);
         }
         assert_eq!(st.sort, SortKey::Pid);
@@ -1222,6 +1224,51 @@ mod tests {
         assert_eq!(rank(&st, &s), [20, 50, 10, 30, 40]);
         st.update(Input::Click(Hit::Header(SortKey::Threads)), &s);
         assert_eq!(rank(&st, &s), [40, 10, 30, 50, 20]);
+    }
+
+    #[test]
+    fn command_sorts_a_to_z_ignoring_case_with_pid_tiebreak_and_click_reverses() {
+        let mut s = five();
+        for (p, c) in s.processes.iter_mut().zip(["zsh -l", "Apple", "apple", "bash", "bash"]) {
+            p.command = c.to_owned();
+        }
+        let mut st = State::new(1000);
+        st.update(Input::Click(Hit::Header(SortKey::Command)), &s);
+        assert_eq!((st.sort, st.desc), (SortKey::Command, false));
+        assert_eq!(rank(&st, &s), [20, 30, 40, 50, 10]);
+        st.update(Input::Click(Hit::Header(SortKey::Command)), &s);
+        assert_eq!(rank(&st, &s), [10, 40, 50, 20, 30], "ties keep pid order");
+    }
+
+    #[test]
+    fn arrows_visit_command_between_name_and_user_and_skip_it_when_hidden() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.sort = SortKey::Name;
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Command);
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::User);
+        st.set_columns(vec![SortKey::Pid, SortKey::Name, SortKey::Cpu, SortKey::Mem]);
+        st.sort = SortKey::Command;
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Cpu, "a hidden command sort moves on");
+        st.sort = SortKey::Name;
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Cpu);
+    }
+
+    #[test]
+    fn command_sort_works_among_tree_siblings() {
+        let mut s = family();
+        for (p, c) in s.processes.iter_mut().zip(["r", "k", "z", "a", "q"]) {
+            p.command = c.to_owned();
+        }
+        let mut st = treed();
+        st.sort = SortKey::Command;
+        st.desc = false;
+        let order: Vec<u32> = st.view(&s).iter().map(|p| p.pid).collect();
+        assert_eq!(order, [5, 1, 2, 4, 3]);
     }
 
     #[test]
