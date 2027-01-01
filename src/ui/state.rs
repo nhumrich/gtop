@@ -18,6 +18,7 @@ pub enum SortKey {
     Name,
     Command,
     User,
+    Threads,
     Cpu,
     Mem,
 }
@@ -25,12 +26,13 @@ pub enum SortKey {
 impl SortKey {
     /// Numbers read best largest first, text smallest first.
     pub fn default_desc(self) -> bool {
-        matches!(self, Self::Cpu | Self::Mem)
+        matches!(self, Self::Cpu | Self::Mem | Self::Threads)
     }
 }
 
-/// Sort keys in on-screen column order. COMMAND is not sortable.
-pub const SORT_ORDER: [SortKey; 5] = [SortKey::Pid, SortKey::Name, SortKey::User, SortKey::Cpu, SortKey::Mem];
+/// Sort keys in on-screen column order.
+pub const SORT_ORDER: [SortKey; 6] =
+    [SortKey::Pid, SortKey::Name, SortKey::User, SortKey::Threads, SortKey::Cpu, SortKey::Mem];
 
 /// The open detail pane. It belongs to one pid, not to the selection.
 #[derive(Debug, Clone, Default)]
@@ -156,6 +158,7 @@ impl State {
             SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             SortKey::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
             SortKey::User => a.user.cmp(&b.user),
+            SortKey::Threads => a.threads.cmp(&b.threads),
             SortKey::Cpu if self.cpu_lazy => self.lazy_cpu(a).total_cmp(&self.lazy_cpu(b)),
             SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
             SortKey::Mem => a.memory.cmp(&b.memory),
@@ -843,10 +846,12 @@ mod tests {
         st.update(Input::Right, &s);
         assert_eq!(st.sort, SortKey::User);
         st.update(Input::Right, &s);
+        assert_eq!((st.sort, st.desc), (SortKey::Threads, true));
+        st.update(Input::Right, &s);
         assert_eq!((st.sort, st.desc), (SortKey::Cpu, true));
-        st.update(Input::Left, &s);
-        st.update(Input::Left, &s);
-        st.update(Input::Left, &s);
+        for _ in 0..4 {
+            st.update(Input::Left, &s);
+        }
         assert_eq!(st.sort, SortKey::Pid);
         st.update(Input::Left, &s);
         assert_eq!((st.sort, st.desc), (SortKey::Mem, true));
@@ -1198,6 +1203,66 @@ mod tests {
 
     fn with_cpu(pairs: &[(u32, f32)]) -> Snapshot {
         snap(pairs.iter().map(|&(pid, cpu)| proc(pid, "p", cpu, 1)).collect())
+    }
+
+    fn threaded() -> Snapshot {
+        let mut s = five();
+        for (p, t) in s.processes.iter_mut().zip([4, 90, 4, 1, 12]) {
+            p.threads = t;
+        }
+        s
+    }
+
+    #[test]
+    fn threads_sort_largest_first_with_pid_tiebreak_and_header_click_reverses() {
+        let s = threaded();
+        let mut st = State::new(1000);
+        st.update(Input::Click(Hit::Header(SortKey::Threads)), &s);
+        assert_eq!(st.sort, SortKey::Threads);
+        assert_eq!(rank(&st, &s), [20, 50, 10, 30, 40]);
+        st.update(Input::Click(Hit::Header(SortKey::Threads)), &s);
+        assert_eq!(rank(&st, &s), [40, 10, 30, 50, 20]);
+    }
+
+    #[test]
+    fn arrows_visit_threads_between_user_and_cpu() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.sort = SortKey::User;
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Threads);
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Cpu);
+    }
+
+    #[test]
+    fn arrows_skip_a_hidden_threads_column_and_leave_a_hidden_sort() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.set_columns(vec![SortKey::Pid, SortKey::Name, SortKey::Cpu, SortKey::Mem]);
+        st.sort = SortKey::User;
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Cpu, "from a hidden sort, go to the next visible one");
+        st.sort = SortKey::Threads;
+        st.update(Input::Left, &s);
+        assert_eq!(st.sort, SortKey::Name);
+        st.sort = SortKey::Threads;
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Cpu);
+    }
+
+    #[test]
+    fn a_hidden_threads_sort_still_sorts_and_works_in_the_tree() {
+        let mut s = family();
+        for (p, t) in s.processes.iter_mut().zip([1, 2, 3, 40, 5]) {
+            p.threads = t;
+        }
+        let mut st = treed();
+        st.set_columns(vec![SortKey::Pid, SortKey::Name, SortKey::Cpu, SortKey::Mem]);
+        st.sort = SortKey::Threads;
+        st.desc = true;
+        let order: Vec<u32> = st.view(&s).iter().map(|p| p.pid).collect();
+        assert_eq!(order, [5, 1, 2, 4, 3, ], "siblings by threads: roots 5 then 1; 2 is the only child of 1; 4 before 3");
     }
 
     #[test]

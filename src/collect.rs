@@ -319,11 +319,13 @@ impl Collector {
     }
 
     /// Refreshes every shard in parallel and returns the pids each shard owns now.
-    fn refresh_shards(&mut self) -> Vec<Vec<Pid>> {
+    fn refresh_shards(&mut self) -> (Vec<Vec<Pid>>, HashMap<u32, u32>) {
         let owned = shard_pids(&list_pids(), self.shards.len());
+        let mut threads: HashMap<u32, u32> = HashMap::new();
         std::thread::scope(|scope| {
+            let mut handles = Vec::new();
             for (shard, pids) in self.shards.iter_mut().zip(&owned) {
-                scope.spawn(move || {
+                handles.push(scope.spawn(move || {
                     shard.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage());
                     // Dead pids are not in `pids`; listing them makes sysinfo drop them.
                     let mut update = pids.clone();
@@ -334,14 +336,24 @@ impl Collector {
                         true,
                         process_refresh_kind(),
                     );
-                });
+                    // sysinfo keeps the count private unless it loads every task, which costs far more.
+                    pids.iter()
+                        .filter_map(|pid| {
+                            let text = fs::read_to_string(format!("/proc/{}/stat", pid.as_u32())).ok()?;
+                            Some((pid.as_u32(), parse_stat_threads(&text)?))
+                        })
+                        .collect::<Vec<(u32, u32)>>()
+                }));
+            }
+            for handle in handles {
+                threads.extend(handle.join().unwrap_or_default());
             }
         });
-        owned
+        (owned, threads)
     }
 
     fn sample_processes(&mut self) {
-        let owned = self.refresh_shards();
+        let (owned, threads) = self.refresh_shards();
         let mut processes: Vec<Process> = Vec::new();
         for (shard, pids) in self.shards.iter().zip(&owned) {
             for process in pids.iter().filter_map(|pid| shard.process(*pid)) {
@@ -371,6 +383,7 @@ impl Collector {
                     }),
                     cpu: process_cpu_share(process.cpu_usage(), self.cores),
                     memory: process.memory(),
+                    threads: threads.get(&process.pid().as_u32()).copied().unwrap_or(0),
                 });
             }
         }
@@ -472,6 +485,14 @@ struct StatusInfo {
     ppid: Option<u32>,
     threads: Option<u32>,
     rss_kib: u64,
+}
+
+/// The thread count, field 20 of `/proc/<pid>/stat`. The name in field 2 can hold spaces and
+/// parentheses, so count fields after the last `)`.
+fn parse_stat_threads(text: &str) -> Option<u32> {
+    let rest = &text[text.rfind(')')? + 1..];
+    // After the name: state is field 3, so field 20 is the 18th token.
+    rest.split_ascii_whitespace().nth(17)?.parse().ok()
 }
 
 /// Reads `/proc/<pid>/status`. Missing lines leave the field empty.
@@ -1118,6 +1139,24 @@ mod tests {
     }
 
     #[test]
+    fn stat_threads_survive_odd_names() {
+        let tail = "S 1 2 3 0 -1 4 5 6 7 8 9 10 11 12 13 14 15 42 0 100";
+        assert_eq!(parse_stat_threads(&format!("7 (bash) {tail}")), Some(15));
+        assert_eq!(parse_stat_threads(&format!("7 (a b) c) ) {tail}")), Some(15));
+        assert_eq!(parse_stat_threads("7 (x"), None);
+        assert_eq!(parse_stat_threads("7 (x) S 1 2"), None);
+        assert_eq!(parse_stat_threads(""), None);
+    }
+
+    #[test]
+    fn sample_reports_threads_for_our_own_process() {
+        let mut c = Collector::new();
+        let snap = c.sample().clone();
+        let me = snap.processes.iter().find(|p| p.pid == std::process::id()).expect("own process");
+        assert!(me.threads >= 1);
+    }
+
+    #[test]
     fn cmdline_joins_and_cleans() {
         assert_eq!(parse_cmdline(b"/bin/sh\0-c\0echo \x1b[31mhi\0"), "/bin/sh -c echo  [31mhi");
         assert_eq!(parse_cmdline(b""), "");
@@ -1138,5 +1177,23 @@ mod tests {
         assert!(second.read_rate.is_some());
         assert!(c.details(pid, Some(first.start + 1)).is_none(), "start time mismatch means pid reuse");
         assert!(c.details(u32::MAX - 1, None).is_none());
+    }
+
+    /// Run with `cargo test --release -- --ignored --nocapture sample_timing`.
+    #[test]
+    #[ignore]
+    fn sample_timing() {
+        let mut c = Collector::new();
+        c.sample();
+        let mut times: Vec<f64> = (0..30)
+            .map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let start = std::time::Instant::now();
+                std::hint::black_box(c.sample());
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!("sample(): {} procs, min {:.2} ms, median {:.2} ms, max {:.2} ms", c.sample().processes.len(), times[0], times[15], times[29]);
     }
 }

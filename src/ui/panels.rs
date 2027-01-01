@@ -496,6 +496,9 @@ fn disk_one_row(cv: &mut Canvas, c: Rect, row: u16, d: &Disk) {
 
 /// Fits 9999.9, so a process on 24 cores can show 2400.0.
 const CPU_VALUE: u16 = 6;
+/// Narrowest table text width that shows THR and still leaves NAME and COMMAND good room.
+/// A 120-column window gives the table 114.
+const THREADS_MIN_WIDTH: u16 = 114;
 
 struct Column {
     key: SortKey,
@@ -515,6 +518,7 @@ fn columns(width: u16) -> Vec<Column> {
     let show_bar = width >= 58;
     let show_user = width >= 70;
     let show_command = width >= 100;
+    let show_threads = width >= THREADS_MIN_WIDTH;
     let mut fixed: Vec<(SortKey, &'static str, u16, bool)> = vec![(SortKey::Pid, "PID", 7, true)];
     let mut flex = 1u16;
     if show_command {
@@ -526,6 +530,9 @@ fn columns(width: u16) -> Vec<Column> {
     }
     if show_user {
         fixed.push((SortKey::User, "USER", 10, false));
+    }
+    if show_threads {
+        fixed.push((SortKey::Threads, "THR", 5, true));
     }
     fixed.push((SortKey::Cpu, "CPU%", if show_bar { CPU_VALUE + 1 + 8 } else { CPU_VALUE }, true));
     fixed.push((SortKey::Mem, "MEM", 5, true));
@@ -634,6 +641,10 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
                 SortKey::Name => name_cell(cv, x, row, col.width, r),
                 SortKey::Command => cv.put_fit(x, row, col.width, &p.command, dim),
                 SortKey::User => cv.put_fit(x, row, col.width, &p.user, dim),
+                SortKey::Threads => {
+                    let txt = if p.threads == 0 { "-".to_owned() } else { p.threads.min(99_999).to_string() };
+                    cv.put_right(x + col.width, row, col.width, &txt, dim);
+                }
                 SortKey::Cpu => {
                     let share = p.cpu * scale;
                     let txt = format::pad_left(&format!("{:.1}", share.clamp(0.0, 9999.9)), usize::from(CPU_VALUE));

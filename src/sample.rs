@@ -114,6 +114,8 @@ pub struct Process {
     /// Share of the whole machine, 0..=100.
     pub cpu: f32,
     pub memory: u64,
+    /// Thread count. 0 when the kernel hid it.
+    pub threads: u32,
 }
 
 /// Extra facts about one process. Read on demand, never in the normal sample.

@@ -162,6 +162,7 @@ fn base() -> Snapshot {
                 command: command.to_owned(),
                 user: user.to_owned(),
                 cpu: 0.0,
+                threads: 1 + (i * 7 % 23) * (i % 4 + 1),
                 memory: ((mem + f64::from(i % 5) * 0.2) * GIB as f64) as u64 / 2,
             }
         })

@@ -161,6 +161,22 @@ mod tests {
     }
 
     #[test]
+    fn thr_column_shows_only_when_the_table_is_wide_enough() {
+        let snap = demo::snapshot();
+        let shows = |cols: u16| {
+            let scene = render(&snap, &State::new(1000), (cols, 40), (10, 20), &Theme::new(None, None));
+            let has = scene.text.iter().any(|r| r.text.starts_with("THR"));
+            let hit = scene.hits.iter().any(|(_, h)| *h == state::Hit::Header(state::SortKey::Threads));
+            assert_eq!(has, hit, "label and click target agree at {cols}");
+            has
+        };
+        assert!(shows(120) && shows(200));
+        assert!(!shows(119) && !shows(80));
+        assert!(panels::sortable(114).contains(&state::SortKey::Threads));
+        assert!(!panels::sortable(113).contains(&state::SortKey::Threads));
+    }
+
+    #[test]
     fn title_names_the_cpu_sort_mode_only_while_sorting_by_cpu() {
         let snap = demo::snapshot();
         let mut state = State::new(1000);
