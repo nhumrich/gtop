@@ -25,12 +25,13 @@ Options:
   --snapshot <file.svg>  write one frame as SVG and exit
   --size <COLSxROWS>     size for --snapshot (default 160x45)
   --tree                 start in the process tree
+  --boxes                start in the memory treemap
   --per-core             show process CPU as a share of one core
   --details              open the detail pane of the first row in --snapshot
   --help                 show this help
   --version              show the version
 
-Settings file keys: sort, reverse, interval, tree, per_core.
+Settings file keys: sort, reverse, interval, tree, boxes, per_core.
 Flags override the file.
 
 Press ? in the app for the keys.";
@@ -43,6 +44,7 @@ struct Args {
     size: (u16, u16),
     details: bool,
     tree: bool,
+    boxes: bool,
     per_core: bool,
 }
 
@@ -52,7 +54,7 @@ enum Parsed {
 }
 
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, per_core: false };
+    let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, boxes: false, per_core: false };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -62,6 +64,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--demo" => out.demo = true,
             "--details" => out.details = true,
             "--tree" => out.tree = true,
+            "--boxes" => out.boxes = true,
             "--per-core" => out.per_core = true,
             "--interval" => {
                 let v = value("--interval")?;
@@ -164,6 +167,7 @@ fn initial_state(args: &Args, config: &config::Config) -> State {
     let mut state = State::new(args.interval.or(config.interval).unwrap_or(1000));
     config::apply(config, &mut state);
     state.tree |= args.tree;
+    state.boxes |= args.boxes;
     state.per_core |= args.per_core;
     state
 }
@@ -187,6 +191,7 @@ fn write_snapshot(args: &Args, config: &config::Config, path: &str) -> Result<()
         service(&mut src, &mut state);
     }
     let fit = ui::table_fit(args.size.0, args.size.1, &snap, state.pane.is_some());
+    state.set_boxes_room(fit.boxes);
     state.set_page(fit.page);
     state.set_columns(fit.sorts);
     let theme = Theme::new(None, None);
@@ -360,6 +365,7 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
         }
         if dirty {
             let fit = ui::table_fit(cols, rows, &snap, state.pane.is_some());
+            state.set_boxes_room(fit.boxes);
             state.set_page(fit.page);
             state.set_columns(fit.sorts);
             state.refit(&snap);
@@ -437,6 +443,16 @@ mod tests {
         assert_eq!((s.interval_ms, s.tree, s.per_core), (2000, true, false));
         let s = initial_state(&run_args(&["--interval", "500", "--per-core"]), &file);
         assert_eq!((s.interval_ms, s.per_core), (500, true));
+    }
+
+    #[test]
+    fn boxes_flag_starts_in_boxes_and_beats_the_file() {
+        assert!(run_args(&["--boxes"]).boxes);
+        assert!(!run_args(&[]).boxes);
+        assert!(initial_state(&run_args(&["--boxes"]), &config::Config::default()).boxes);
+        let file = config::Config { boxes: true, ..config::Config::default() };
+        assert!(initial_state(&run_args(&[]), &file).boxes);
+        assert!(HELP.contains("--boxes") && HELP.contains("boxes"));
     }
 
     #[test]

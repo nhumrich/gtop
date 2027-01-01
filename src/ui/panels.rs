@@ -2,6 +2,7 @@
 
 use super::draw::{Canvas, Grow, Rect, Style};
 use super::detail;
+use super::boxes;
 use super::tree;
 use super::format;
 use super::layout;
@@ -87,6 +88,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
             ("\u{2190}/\u{2192}", "sort"),
             ("Enter", "details"),
             ("t", "tree"),
+            ("b", "boxes"),
             ("[ ]", "fold"),
             ("i", "per-core"),
             ("x", "term"),
@@ -106,6 +108,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
         "\u{2190}/\u{2192}" => 4,
         "Enter" => 5,
         "t" => 6,
+        "b" => 6,
         "x" => 7,
         "X" => 8,
         "i" => 9,
@@ -113,7 +116,12 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
         "space" => 11,
         _ => 12,
     };
-    let shown = |k: &str| k != "[ ]" || state.tree;
+    let boxed = state.boxes_shown();
+    let shown = |k: &str| match k {
+        "[ ]" => state.tree && !boxed,
+        "j/k" | "\u{2190}/\u{2192}" | "Enter" | "x" | "X" | "i" => !boxed,
+        _ => true,
+    };
     let mut order: Vec<usize> = (0..hints.len()).filter(|i| shown(hints[*i].0)).collect();
     order.sort_by_key(|i| priority(hints[*i].0));
     let limit = r.cols.saturating_sub(4);
@@ -693,16 +701,24 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         return 0;
     }
     let t = cv.theme.clone();
-    let rows = state.rows(snap);
+    let boxed = state.boxes_shown() && boxes::fits(c);
+    let rows = if boxed { Vec::new() } else { state.rows(snap) };
+    let shown = if boxed { state.matching(snap).len() } else { rows.len() };
     let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
 
-    let count = if rows.len() == snap.processes.len() {
-        rows.len().to_string()
+    let count = if shown == snap.processes.len() {
+        shown.to_string()
     } else {
-        format!("{} of {}", rows.len(), snap.processes.len())
+        format!("{shown} of {}", snap.processes.len())
     };
-    let mode = if state.tree { "   tree" } else { "" };
-    let cpu_mode = match (state.sort == SortKey::Cpu, state.cpu_lazy) {
+    let mode = if boxed {
+        "   boxes"
+    } else if state.tree {
+        "   tree"
+    } else {
+        ""
+    };
+    let cpu_mode = match (state.sort == SortKey::Cpu && !boxed, state.cpu_lazy) {
         (false, _) => "",
         (true, true) => "   cpu lazy",
         (true, false) => "   cpu direct",
@@ -719,6 +735,11 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
             cv.put(col, c.row, "/ ", cv.style(t.dim));
             cv.put(col + 2, c.row, &tgk_tail(&shown, w), cv.bold(t.fg));
         }
+    }
+    if boxed {
+        let groups = boxes::group(&state.matching(snap));
+        boxes::draw(cv, Rect::new(c.col, c.row + 1, c.cols, c.rows - 1), groups, snap.memory.total);
+        return 0;
     }
     if c.rows < 2 {
         return 0;
@@ -859,6 +880,7 @@ pub fn help(cv: &mut Canvas, screen: Rect) {
         ("C", "CPU sort: lazy (smoothed) or direct"),
         ("Enter", "open or close process details"),
         ("t", "list or process tree"),
+        ("b", "memory boxes, one per program"),
         ("[ ]", "fold or unfold a tree branch"),
         ("i", "CPU per machine or per core"),
         ("/", "filter (Enter keeps, Esc clears)"),

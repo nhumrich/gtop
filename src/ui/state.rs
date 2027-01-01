@@ -114,6 +114,10 @@ pub struct State {
     pub pane: Option<Pane>,
     /// Show processes as a parent and child tree.
     pub tree: bool,
+    /// Show the processes as a memory treemap, one box per program.
+    pub boxes: bool,
+    /// The card is big enough for boxes. Set from the same size check the drawing uses.
+    boxes_room: bool,
     /// Rank CPU by a smoothed value, so rows do not jump at every sample.
     pub cpu_lazy: bool,
     /// Smoothed CPU by pid, with the start time that says which process it belongs to.
@@ -143,6 +147,8 @@ impl State {
             columns: SORT_ORDER.to_vec(),
             pane: None,
             tree: false,
+            boxes: false,
+            boxes_room: true,
             cpu_lazy: true,
             smooth: HashMap::new(),
             per_core: false,
@@ -208,6 +214,21 @@ impl State {
         tree::build(&all, (!needle.is_empty()).then_some(&is_match as &dyn Fn(&Process) -> bool), &self.collapsed)
     }
 
+    /// True when the card draws boxes. Keys and drawing both ask this, so they cannot disagree.
+    pub fn boxes_shown(&self) -> bool {
+        self.boxes && self.boxes_room
+    }
+
+    pub fn set_boxes_room(&mut self, room: bool) {
+        self.boxes_room = room;
+    }
+
+    /// The processes that match the filter, in sample order.
+    pub fn matching<'a>(&self, snap: &'a Snapshot) -> Vec<&'a Process> {
+        let needle = self.filter.to_lowercase();
+        snap.processes.iter().filter(|p| needle.is_empty() || matches_filter(p, &needle)).collect()
+    }
+
     /// Filtered and sorted processes, in the order of `rows`.
     pub fn view<'a>(&self, snap: &'a Snapshot) -> Vec<&'a Process> {
         self.rows(snap).into_iter().map(|r| r.p).collect()
@@ -247,7 +268,7 @@ impl State {
         if !std::mem::take(&mut self.refresh) {
             return None;
         }
-        self.pane.as_ref().filter(|p| !p.exited).map(|p| (p.pid, p.data.as_ref().map(|d| d.start)))
+        self.pane.as_ref().filter(|p| !p.exited && !self.boxes_shown()).map(|p| (p.pid, p.data.as_ref().map(|d| d.start)))
     }
 
     /// `None` means the process is gone, so the pane keeps its last values.
@@ -378,9 +399,37 @@ impl State {
         }
     }
 
+    fn toggle_boxes(&mut self) {
+        self.boxes = !self.boxes;
+        // The pane was not read while hidden.
+        self.refresh = self.pane.is_some();
+    }
+
+    /// Keys that act on a process or the list do nothing while boxes show, because no row is on screen.
+    fn acts_on_rows(input: &Input) -> bool {
+        matches!(
+            input,
+            Input::Enter
+                | Input::Left
+                | Input::Right
+                | Input::Up
+                | Input::Down
+                | Input::PageUp
+                | Input::PageDown
+                | Input::Home
+                | Input::End
+                | Input::Wheel(_)
+                | Input::Click(_)
+                | Input::Char('j' | 'k' | 'c' | 'C' | 'm' | 'p' | 'n' | 'x' | 'X' | '[' | ']')
+        )
+    }
+
     fn normal(&mut self, input: Input, snap: &Snapshot) -> Action {
+        if self.boxes_shown() && Self::acts_on_rows(&input) {
+            return Action::None;
+        }
         match input {
-            Input::Esc if self.pane.is_some() => self.pane = None,
+            Input::Esc if self.pane.is_some() && !self.boxes_shown() => self.pane = None,
             Input::Ctrl('c') | Input::Esc | Input::Char('q') => return Action::Quit,
             Input::Enter => self.toggle_pane(snap),
             Input::Left => self.cycle_sort(-1),
@@ -411,7 +460,14 @@ impl State {
             Input::Char('m') => self.sort_by_key(SortKey::Mem),
             Input::Char('p') => self.sort_by_key(SortKey::Pid),
             Input::Char('n') => self.sort_by_key(SortKey::Name),
-            Input::Char('t') => self.toggle_tree(snap),
+            Input::Char('t') => {
+                if self.boxes_shown() {
+                    self.toggle_boxes();
+                    self.tree = false;
+                }
+                self.toggle_tree(snap);
+            }
+            Input::Char('b') => self.toggle_boxes(),
             Input::Char('i') => self.per_core = !self.per_core,
             Input::Char('[') => self.fold(snap, true),
             Input::Char(']') => self.fold(snap, false),
@@ -441,10 +497,10 @@ impl State {
             Input::Char(c) if !c.is_control() && self.filter.chars().count() < FILTER_MAX => {
                 self.filter.push(c);
             }
-            Input::Down => self.move_by(snap, 1),
-            Input::Up => self.move_by(snap, -1),
-            Input::PageDown => self.move_by(snap, self.page as isize),
-            Input::PageUp => self.move_by(snap, -(self.page as isize)),
+            Input::Down if !self.boxes_shown() => self.move_by(snap, 1),
+            Input::Up if !self.boxes_shown() => self.move_by(snap, -1),
+            Input::PageDown if !self.boxes_shown() => self.move_by(snap, self.page as isize),
+            Input::PageUp if !self.boxes_shown() => self.move_by(snap, -(self.page as isize)),
             _ => {}
         }
         Action::None
@@ -1039,6 +1095,120 @@ mod tests {
         st.update(Input::Enter, &s);
         st.set_details(30, None);
         assert!(st.pane.is_none());
+    }
+
+    fn boxed() -> State {
+        let mut st = State::new(1000);
+        st.boxes = true;
+        st
+    }
+
+    #[test]
+    fn b_toggles_boxes_and_keeps_the_selection_and_the_tree() {
+        let s = five();
+        let mut st = treed();
+        st.update(Input::Char('j'), &s);
+        let (sel, rows) = (st.selected, st.view(&s).len());
+        st.update(Input::Char('b'), &s);
+        assert!(st.boxes_shown());
+        st.update(Input::Char('b'), &s);
+        assert!(!st.boxes && st.tree);
+        assert_eq!((st.selected, st.view(&s).len()), (sel, rows));
+    }
+
+    #[test]
+    fn t_leaves_boxes_for_the_tree() {
+        let s = five();
+        let mut st = boxed();
+        st.update(Input::Char('t'), &s);
+        assert!(!st.boxes && st.tree);
+    }
+
+    #[test]
+    fn process_keys_do_nothing_while_boxes_show() {
+        let s = five();
+        let mut st = boxed();
+        st.selected = Some(30);
+        let (sort, desc, sel) = (st.sort, st.desc, st.selected);
+        for input in [
+            Input::Char('x'),
+            Input::Char('X'),
+            Input::Enter,
+            Input::Down,
+            Input::Up,
+            Input::Char('j'),
+            Input::Char('k'),
+            Input::PageDown,
+            Input::End,
+            Input::Left,
+            Input::Right,
+            Input::Char('c'),
+            Input::Char('C'),
+            Input::Char('m'),
+            Input::Char('p'),
+            Input::Char('n'),
+            Input::Char('['),
+            Input::Wheel(3),
+            Input::Click(Hit::Row(10)),
+            Input::Click(Hit::Header(SortKey::Pid)),
+        ] {
+            assert_eq!(st.update(input.clone(), &s), Action::None);
+            assert_eq!(st.mode, Mode::Normal, "{input:?} opened a prompt");
+        }
+        assert_eq!((st.sort, st.desc, st.selected, st.pane.is_none()), (sort, desc, sel, true));
+        assert!(st.boxes_shown());
+    }
+
+    #[test]
+    fn global_keys_still_work_while_boxes_show() {
+        let s = five();
+        let mut st = boxed();
+        st.update(Input::Char('/'), &s);
+        assert_eq!(st.mode, Mode::Filter);
+        st.update(Input::Down, &s);
+        st.update(Input::Esc, &s);
+        st.update(Input::Char(' '), &s);
+        assert!(st.paused);
+        st.update(Input::Char('+'), &s);
+        st.update(Input::Char('?'), &s);
+        assert_eq!(st.mode, Mode::Help);
+        st.update(Input::Char('x'), &s);
+        assert_eq!(st.update(Input::Char('q'), &s), Action::Quit);
+    }
+
+    #[test]
+    fn too_small_a_card_keeps_the_list_and_its_keys() {
+        let s = five();
+        let mut st = boxed();
+        st.set_boxes_room(false);
+        assert!(!st.boxes_shown());
+        st.update(Input::Char('j'), &s);
+        st.update(Input::Char('x'), &s);
+        assert!(matches!(st.mode, Mode::Confirm { .. }));
+    }
+
+    #[test]
+    fn the_pane_hides_and_is_not_read_while_boxes_show() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        st.take_refresh();
+        st.update(Input::Char('b'), &s);
+        st.update(Input::Tick, &s);
+        assert_eq!(st.take_refresh(), None);
+        assert!(st.pane.is_some());
+        st.update(Input::Char('b'), &s);
+        assert_eq!(st.take_refresh().map(|r| r.0), Some(30));
+    }
+
+    #[test]
+    fn matching_applies_the_filter_before_grouping() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.filter = "char".into();
+        assert_eq!(st.matching(&s).len(), 1);
+        st.filter.clear();
+        assert_eq!(st.matching(&s).len(), 5);
     }
 
     fn family() -> Snapshot {
