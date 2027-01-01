@@ -29,6 +29,10 @@ pub struct Theme {
     pub grid: Rgb,
     pub dim: Rgb,
     pub faint: Rgb,
+    /// Selected-row variants: `card_hi` is too close to the normal track and dim text.
+    pub track_hi: Rgb,
+    pub dim_hi: Rgb,
+    pub faint_hi: Rgb,
     pub cpu: Rgb,
     pub mem: Rgb,
     pub gpu: Rgb,
@@ -47,16 +51,21 @@ impl Theme {
         let fg = fg.unwrap_or(if dark { Rgb(0xd5, 0xda, 0xe3) } else { Rgb(0x2a, 0x2e, 0x37) });
         let card = bg.mix(fg, 0.055);
         // Light themes need deeper accents to stay readable on pale cards.
+        let card_hi = bg.mix(fg, 0.15);
         let tone = |c: Rgb| if dark { c } else { c.mix(Rgb(0, 0, 0), 0.38) };
+        let (track, dim, faint) = (card.mix(fg, 0.11), fg.mix(card, 0.42), fg.mix(card, 0.62));
         Self {
             bg,
             fg,
             card,
-            card_hi: bg.mix(fg, 0.15),
-            track: card.mix(fg, 0.11),
+            card_hi,
+            track,
             grid: card.mix(fg, 0.075),
-            dim: fg.mix(card, 0.42),
-            faint: fg.mix(card, 0.62),
+            dim,
+            faint,
+            track_hi: card_hi.mix(fg, 0.22),
+            dim_hi: fg.mix(card_hi, 0.2),
+            faint_hi: fg.mix(card_hi, 0.4),
             cpu: tone(Rgb(0x7a, 0xa2, 0xf7)),
             mem: tone(Rgb(0xb7, 0x94, 0xf6)),
             gpu: tone(Rgb(0x7f, 0xd8, 0x9a)),
@@ -84,6 +93,48 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linear(c: u8) -> f32 {
+        let v = f32::from(c) / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn lum(c: Rgb) -> f32 {
+        0.2126 * linear(c.0) + 0.7152 * linear(c.1) + 0.0722 * linear(c.2)
+    }
+
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    fn themes() -> [Theme; 2] {
+        [Theme::new(None, None), Theme::new(Some(Rgb(0xff, 0xff, 0xff)), Some(Rgb(0x1f, 0x23, 0x28)))]
+    }
+
+    #[test]
+    fn dim_text_is_readable_on_the_selected_row() {
+        for t in themes() {
+            assert!(contrast(t.dim_hi, t.card_hi) >= 4.5, "dark={}: {}", t.dark, contrast(t.dim_hi, t.card_hi));
+        }
+    }
+
+    #[test]
+    fn faint_text_stays_dimmer_than_dim_hi_but_readable_on_the_selected_row() {
+        for t in themes() {
+            let faint = contrast(t.faint_hi, t.card_hi);
+            assert!(faint >= 3.0 && faint < contrast(t.dim_hi, t.card_hi), "dark={}: {faint}", t.dark);
+        }
+    }
+
+    #[test]
+    fn selected_row_track_is_as_visible_as_the_normal_track() {
+        for t in themes() {
+            let normal = contrast(t.track, t.card);
+            let hi = contrast(t.track_hi, t.card_hi);
+            assert!(hi >= normal && hi >= 1.25, "dark={}: {hi} vs {normal}", t.dark);
+        }
+    }
 
     #[test]
     fn warm_colours_only_when_hot() {

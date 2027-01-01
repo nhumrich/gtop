@@ -628,7 +628,9 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
     for (i, r) in rows.iter().enumerate().skip(scroll).take(page) {
         let p = r.p;
         let row = head + 1 + (i - scroll) as u16;
-        if state.selected.is_some() && i == selected {
+        let hi = state.selected.is_some() && i == selected;
+        let dim = if hi { cv.style(t.dim_hi) } else { dim };
+        if hi {
             cv.row_highlight(Rect::new(card.col + 1, row, card.cols.saturating_sub(2), 1), t.card_hi);
         }
         cv.hits.push((Rect::new(card.col, row, card.cols, 1), Hit::Row(p.pid)));
@@ -636,7 +638,7 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
             let x = c.col + col.col;
             match col.key {
                 SortKey::Pid => cv.put(x + col.width.saturating_sub(digits(p.pid)), row, &p.pid.to_string(), dim),
-                SortKey::Name => name_cell(cv, x, row, col.width, r),
+                SortKey::Name => name_cell(cv, x, row, col.width, r, hi),
                 SortKey::Command => cv.put_fit(x, row, col.width, &p.command, dim),
                 SortKey::User => cv.put_fit(x, row, col.width, &p.user, dim),
                 SortKey::Threads => {
@@ -649,7 +651,8 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
                     cv.put(x, row, &txt, if share >= 0.05 { cv.style(t.fg) } else { dim });
                     if col.width > CPU_VALUE + 8 {
                         let level = share.min(100.0);
-                        cv.bar(x + CPU_VALUE + 1, row, 8, 0.26, level / 100.0, t.level(level, t.cpu), 0.0);
+                        let track = if hi { t.track_hi } else { t.track };
+                        cv.bar_on(x + CPU_VALUE + 1, row, 8, 0.26, level / 100.0, t.level(level, t.cpu), 0.0, track);
                     }
                 }
                 SortKey::Mem => {
@@ -665,9 +668,9 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
 }
 
 /// NAME cell: quiet guide lines, the name, and the count of rows a fold hides.
-fn name_cell(cv: &mut Canvas, x: u16, row: u16, width: u16, r: &tree::Row) {
+fn name_cell(cv: &mut Canvas, x: u16, row: u16, width: u16, r: &tree::Row, hi: bool) {
     let t = cv.theme.clone();
-    let dim = cv.style(t.dim);
+    let dim = cv.style(if hi { t.dim_hi } else { t.dim });
     let name_style = if r.dim { dim } else { cv.style(t.fg) };
     // Leave the name at least half the column.
     let skip = r.prefix.chars().count().saturating_sub(usize::from((width / 2) & !1));

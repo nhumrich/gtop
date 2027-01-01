@@ -255,6 +255,29 @@ mod tests {
     }
 
     #[test]
+    fn selected_row_uses_the_stronger_dim_and_track_colours() {
+        let snap = demo::snapshot();
+        let theme = Theme::new(None, None);
+        let mut state = State::new(1000);
+        state.update(state::Input::Click(Hit::Row(snap.processes[1].pid)), &snap);
+        let s = render(&snap, &state, (160, 45), (10, 20), &theme);
+        let row_of = |pid: u32| s.hits.iter().find_map(|(r, h)| matches!(h, Hit::Row(p) if *p == pid).then_some(r.row)).expect("row");
+        let (sel, other) = (snap.processes[1].pid, snap.processes[2].pid);
+        let pid_fg = |pid: u32| {
+            let row = row_of(pid);
+            s.text.iter().find(|r| r.row == row && r.text == pid.to_string()).expect("pid cell").style.fg
+        };
+        assert_eq!(pid_fg(sel), theme.dim_hi);
+        assert_eq!(pid_fg(other), theme.dim);
+        let has = |pid: u32, c: theme::Rgb| {
+            let y = u32::from(row_of(pid)) * 20 + 10;
+            (0..u32::from(s.cols - 6) * 10).any(|x| s.pixmap.pixel(x, y).is_some_and(|p| (p.red(), p.green(), p.blue()) == (c.0, c.1, c.2)))
+        };
+        assert!(has(sel, theme.track_hi) && !has(sel, theme.track));
+        assert!(has(other, theme.track) && !has(other, theme.track_hi));
+    }
+
+    #[test]
     fn mid_pane_has_padding_and_one_decimal_cpu() {
         let (snap, state) = with_pane(false);
         let s = render(&snap, &state, (120, 35), (10, 20), &Theme::new(None, None));

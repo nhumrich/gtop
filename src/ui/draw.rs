@@ -193,6 +193,12 @@ impl Canvas {
     /// second segment (such as cached memory) after the first.
     #[allow(clippy::too_many_arguments)]
     pub fn bar(&mut self, col: u16, row: u16, cols: u16, thick: f32, frac: f32, fill: Rgb, ghost: f32) {
+        self.bar_on(col, row, cols, thick, frac, fill, ghost, self.theme.track);
+    }
+
+    /// Like `bar`, on a track of the given colour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bar_on(&mut self, col: u16, row: u16, cols: u16, thick: f32, frac: f32, fill: Rgb, ghost: f32, track: Rgb) {
         if cols == 0 || row >= self.rows {
             return;
         }
@@ -200,7 +206,7 @@ impl Canvas {
         let w = f32::from(cols) * self.cw;
         let h = (thick * self.ch).round().max(2.0);
         let y = y + ((self.ch - h) / 2.0).round();
-        let (track, r) = (self.theme.track, h / 2.0);
+        let r = h / 2.0;
         self.fill_rrect(x, y, w, h, r, track, 1.0);
         let min = h.min(w);
         // A share that prints as 0% must not show the rounded end cap as a dot.
