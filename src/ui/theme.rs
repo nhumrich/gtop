@@ -32,7 +32,6 @@ pub struct Theme {
     /// Selected-row variants: `card_hi` is too close to the normal track and dim text.
     pub track_hi: Rgb,
     pub dim_hi: Rgb,
-    pub faint_hi: Rgb,
     pub cpu: Rgb,
     pub mem: Rgb,
     pub gpu: Rgb,
@@ -65,7 +64,6 @@ impl Theme {
             faint,
             track_hi: card_hi.mix(fg, 0.22),
             dim_hi: fg.mix(card_hi, 0.2),
-            faint_hi: fg.mix(card_hi, 0.4),
             cpu: tone(Rgb(0x7a, 0xa2, 0xf7)),
             mem: tone(Rgb(0xb7, 0x94, 0xf6)),
             gpu: tone(Rgb(0x7f, 0xd8, 0x9a)),
@@ -116,14 +114,6 @@ mod tests {
     fn dim_text_is_readable_on_the_selected_row() {
         for t in themes() {
             assert!(contrast(t.dim_hi, t.card_hi) >= 4.5, "dark={}: {}", t.dark, contrast(t.dim_hi, t.card_hi));
-        }
-    }
-
-    #[test]
-    fn faint_text_stays_dimmer_than_dim_hi_but_readable_on_the_selected_row() {
-        for t in themes() {
-            let faint = contrast(t.faint_hi, t.card_hi);
-            assert!(faint >= 3.0 && faint < contrast(t.dim_hi, t.card_hi), "dark={}: {faint}", t.dark);
         }
     }
 
