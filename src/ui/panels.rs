@@ -1,6 +1,6 @@
 //! One function per card. Each draws inside its cell rectangle and degrades when it is short.
 
-use super::draw::{Canvas, Grow, Rect, Style};
+use super::draw::{self, Canvas, Grow, Rect, Style};
 use super::detail;
 use super::tree;
 use super::format;
@@ -89,6 +89,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
             ("t", "tree"),
             ("[ ]", "fold"),
             ("i", "per-core"),
+            ("h", "heatmap"),
             ("x", "term"),
             ("X", "kill"),
             ("space", "pause"),
@@ -109,6 +110,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
         "x" => 7,
         "X" => 8,
         "i" => 9,
+        "h" => 9,
         "[ ]" => 10,
         "space" => 11,
         _ => 12,
@@ -135,7 +137,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
     }
 }
 
-pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
+pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot, heatmap: bool) {
     let c = content(card);
     cv.clip = c;
     if c.rows == 0 {
@@ -167,6 +169,9 @@ pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
     }
     cv.segs_right(c.right(), row, &right_segs);
 
+    if heatmap && heat_view(cv, c, cpu) {
+        return;
+    }
     let n = cpu.cores.len();
     let want_core_rows = layout::core_rows(c.cols, n);
     let body = c.rows - 1;
@@ -182,6 +187,57 @@ pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
     if show_cores {
         core_grid(cv, c, c.row + 1 + graph_rows, &cpu.cores);
     }
+}
+
+/// The text row next to a strip.
+fn heat_row(s: &draw::Strip, y0: u32, ch: f32, rows: &std::ops::Range<u16>) -> u16 {
+    (((y0 + (s.y0 + s.y1) / 2) as f32 / ch) as u16).clamp(rows.start, rows.end.saturating_sub(1))
+}
+
+/// Every `stride`-th strip, with the smallest stride that gives each label its own text row.
+fn heat_labels(strips: &[draw::Strip], y0: u32, ch: f32, rows: &std::ops::Range<u16>) -> Vec<(usize, u16)> {
+    let mut stride = 1;
+    loop {
+        let picks: Vec<(usize, u16)> = strips.iter().step_by(stride).map(|s| (s.first, heat_row(s, y0, ch, rows))).collect();
+        if picks.windows(2).all(|w| w[0].1 < w[1].1) {
+            return picks;
+        }
+        stride *= 2;
+    }
+}
+
+/// Per-core heatmap under the title row. False, drawing nothing, when the card is too small for it.
+fn heat_view(cv: &mut Canvas, c: Rect, cpu: &crate::sample::Cpu) -> bool {
+    let n = cpu.core_history.len();
+    let body = c.rows.saturating_sub(1);
+    if n == 0 || body < 3 {
+        return false;
+    }
+    let t = cv.theme.clone();
+    let label_w = format!("{}", n - 1).len() as u16 + 1;
+    let (x, y) = cv.px(c.col + label_w, c.row + 1);
+    let h = f32::from(body) * cv.ch - gap(cv);
+    let y0 = y.round() as u32;
+    let h_px = ((y + h).round() as u32).saturating_sub(y0);
+    let full_rows = h_px as f32 / n as f32 >= cv.ch;
+    let right_w = if full_rows && c.cols >= label_w + 4 + 10 { 4 } else { 0 };
+    let Some(plot_cols) = c.cols.checked_sub(label_w + right_w).filter(|w| *w >= 4) else {
+        return false;
+    };
+    cv.heatmap(x, y, f32::from(plot_cols) * cv.cw, h, &cpu.core_history);
+    let strips = draw::heat_strips(h_px, n);
+    let rows = c.row + 1..c.row + 1 + body;
+    for (core, row) in heat_labels(&strips, y0, cv.ch, &rows) {
+        cv.put(c.col, row, &format::pad_left(&core.to_string(), usize::from(label_w) - 1), cv.style(t.dim));
+    }
+    if right_w > 0 {
+        for s in &strips {
+            let row = heat_row(s, y0, cv.ch, &rows);
+            let pct = cpu.core_history[s.first].last().clamp(0.0, 100.0);
+            cv.put(c.right() - 4, row, &format!("{pct:>3.0}%"), cv.style(t.dim));
+        }
+    }
+    true
 }
 
 fn core_grid(cv: &mut Canvas, c: Rect, top: u16, cores: &[f32]) {
@@ -861,6 +917,7 @@ pub fn help(cv: &mut Canvas, screen: Rect) {
         ("t", "list or process tree"),
         ("[ ]", "fold or unfold a tree branch"),
         ("i", "CPU per machine or per core"),
+        ("h", "CPU card: graph or per-core heatmap"),
         ("/", "filter (Enter keeps, Esc clears)"),
         ("x", "send TERM to selection"),
         ("X", "send KILL to selection"),

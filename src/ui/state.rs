@@ -120,6 +120,8 @@ pub struct State {
     smooth: HashMap<u32, (u64, f32)>,
     /// Show process CPU as a share of one core, so it can pass 100.
     pub per_core: bool,
+    /// Draw the CPU card as a per-core heatmap.
+    pub heatmap: bool,
     /// Folded branches, by pid and start time so a reused pid does not inherit the fold.
     collapsed: HashMap<u32, u64>,
     refresh: bool,
@@ -146,6 +148,7 @@ impl State {
             cpu_lazy: true,
             smooth: HashMap::new(),
             per_core: false,
+            heatmap: false,
             collapsed: HashMap::new(),
             refresh: false,
             anchor: 0,
@@ -413,6 +416,7 @@ impl State {
             Input::Char('n') => self.sort_by_key(SortKey::Name),
             Input::Char('t') => self.toggle_tree(snap),
             Input::Char('i') => self.per_core = !self.per_core,
+            Input::Char('h') => self.heatmap = !self.heatmap,
             Input::Char('[') => self.fold(snap, true),
             Input::Char(']') => self.fold(snap, false),
             Input::Char('/') => self.mode = Mode::Filter,
@@ -1175,6 +1179,21 @@ mod tests {
         st.update(Input::Char('X'), &s);
         assert!(matches!(st.mode, Mode::Confirm { pid: 3, .. }));
         assert_eq!(st.update(Input::Char('y'), &s), Action::Kill { pid: 3, start: 30, name: "editor".into(), force: true });
+    }
+
+    #[test]
+    fn h_toggles_the_heatmap_and_does_nothing_in_the_filter() {
+        let s = family();
+        let mut st = State::new(1000);
+        assert!(!st.heatmap);
+        st.update(Input::Char('h'), &s);
+        assert!(st.heatmap);
+        st.update(Input::Char('h'), &s);
+        assert!(!st.heatmap);
+        st.update(Input::Char('/'), &s);
+        st.update(Input::Char('h'), &s);
+        assert!(!st.heatmap);
+        assert_eq!(st.filter, "h");
     }
 
     #[test]

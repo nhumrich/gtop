@@ -6,6 +6,7 @@ use tiny_skia::{
 };
 
 use super::state::Hit;
+use crate::sample::Series;
 use super::theme::{Rgb, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -335,6 +336,54 @@ impl Canvas {
         self.pm.stroke_path(&line, &paint(c, 1.0), &stroke, Transform::identity(), None);
     }
 
+    /// One strip per series, first series on top, newest sample at the right edge.
+    /// Samples use the spacing of `graph`, so both views cover the same time span.
+    /// Writes whole pixels: no anti-aliasing, so cells meet without seams.
+    pub fn heatmap(&mut self, x: f32, y: f32, w: f32, h: f32, rows: &[Series]) {
+        let step = (self.cw / 2.0).max(2.0);
+        let (pw, ph) = (self.pm.width() as i64, self.pm.height() as i64);
+        let (x0, x1) = ((x.round() as i64).clamp(0, pw), ((x + w).round() as i64).clamp(0, pw));
+        let (y0, y1) = ((y.round() as i64).clamp(0, ph), ((y + h).round() as i64).clamp(0, ph));
+        if x1 - x0 < 1 || y1 - y0 < 1 || rows.is_empty() {
+            return;
+        }
+        let lut: Vec<[u8; 4]> = (0..=255u32)
+            .map(|i| {
+                let c = heat_color(&self.theme, i as f32 / 2.55);
+                [c.0, c.1, c.2, 255]
+            })
+            .collect();
+        let idle = lut[0];
+        let cells = (((x1 - x0) as f32 / step).ceil() as usize).max(1);
+        let recent: Vec<Vec<f32>> = rows.iter().map(|s| s.values().rev().take(cells).collect()).collect();
+        let width = self.pm.width() as usize;
+        let data = self.pm.data_mut();
+        let mut line = vec![idle; (x1 - x0) as usize];
+        for strip in heat_strips((y1 - y0) as u32, rows.len()) {
+            line.fill(idle);
+            for j in 0..cells {
+                let hot = recent[strip.first..strip.end]
+                    .iter()
+                    .filter_map(|r| r.get(j))
+                    .fold(None, |m: Option<f32>, v| Some(m.map_or(*v, |m| m.max(*v))));
+                let Some(v) = hot else { continue };
+                let v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+                let xr = x1 - (j as f32 * step).round() as i64;
+                let xl = (x1 - ((j + 1) as f32 * step).round() as i64).max(x0);
+                if xr > xl {
+                    line[(xl - x0) as usize..(xr - x0) as usize].fill(lut[(v * 2.55).round() as usize]);
+                }
+            }
+            let gap = u32::from(strip.y1 - strip.y0 >= 4);
+            for py in strip.y0..strip.y1 - gap {
+                let at = ((y0 + i64::from(py)) as usize * width + x0 as usize) * 4;
+                for (k, px) in line.iter().enumerate() {
+                    data[at + k * 4..at + k * 4 + 4].copy_from_slice(px);
+                }
+            }
+        }
+    }
+
     /// A 1px hairline across `w` pixels.
     pub fn hline(&mut self, x: f32, y: f32, w: f32, c: Rgb) {
         if let Some(r) = SkRect::from_xywh(x, y.round(), w.max(0.0), self.s.max(1.0)) {
@@ -480,6 +529,43 @@ pub fn cut_to(text: &str, max: u16) -> String {
     out
 }
 
+/// A band of pixel rows for one strip of the heatmap, and the cores it shows (merged by max).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Strip {
+    pub y0: u32,
+    pub y1: u32,
+    pub first: usize,
+    pub end: usize,
+}
+
+/// Splits `h` pixel rows among `n` cores. With more cores than pixels, neighbours share a strip.
+pub fn heat_strips(h: u32, n: usize) -> Vec<Strip> {
+    let m = n.min(h as usize);
+    (0..m)
+        .map(|k| Strip {
+            y0: (k as u64 * u64::from(h) / m as u64) as u32,
+            y1: ((k as u64 + 1) * u64::from(h) / m as u64) as u32,
+            first: k * n / m,
+            end: (k + 1) * n / m,
+        })
+        .collect()
+}
+
+/// Idle is just above the card, then the CPU accent, then the warning and critical colours at the `Theme::level` limits.
+pub fn heat_color(t: &Theme, pct: f32) -> Rgb {
+    let idle = t.card.mix(t.fg, 0.06);
+    let p = if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 };
+    if p < 50.0 {
+        idle.mix(t.cpu, (p / 50.0).powf(1.2))
+    } else if p < 80.0 {
+        t.cpu.mix(t.warn, ((p - 50.0) / 30.0).powi(2))
+    } else if p < 92.0 {
+        t.warn.mix(t.crit, (p - 80.0) / 12.0)
+    } else {
+        t.crit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +674,77 @@ mod tests {
         cv.ring(50.0, 50.0, 30.0, 0.0, 0.5, t.cpu, t.track);
         cv.ring(50.0, 50.0, 30.0, 90.0, 0.5, t.cpu, t.track);
         cv.ring(-500.0, 1e9, 30.0, 6.0, 0.5, t.cpu, t.track);
+    }
+
+    fn series(vals: &[f32]) -> Series {
+        let mut s = Series::default();
+        vals.iter().for_each(|v| s.push(*v));
+        s
+    }
+
+    #[test]
+    fn heat_ramp_runs_from_near_the_card_to_critical_in_both_themes() {
+        for t in [Theme::new(None, None), Theme::new(Some(Rgb(255, 255, 255)), Some(Rgb(0x1f, 0x23, 0x28)))] {
+            assert_eq!(heat_color(&t, 100.0), t.crit);
+            assert_eq!(heat_color(&t, 92.0), t.crit);
+            assert_eq!(heat_color(&t, 80.0), t.warn);
+            assert_eq!(heat_color(&t, 50.0), t.cpu);
+            let idle = heat_color(&t, 0.0);
+            assert!(idle != t.card && (i32::from(idle.0) - i32::from(t.card.0)).abs() < 24, "idle hugs the card");
+            assert!(heat_color(&t, 15.0) != idle, "low load shows");
+            assert!((heat_color(&t, 100.0).luma() - t.card.luma()).abs() > 0.2, "hot stands out, dark={}", t.dark);
+            assert_eq!(heat_color(&t, f32::NAN), idle);
+        }
+    }
+
+    #[test]
+    fn heatmap_paints_hot_core_over_idle_core_with_newest_at_the_right() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(12, 6, (10, 20), &t);
+        let rows = [series(&[0.0, 0.0, 0.0, 0.0]), series(&[100.0, 100.0, 100.0, 0.0]), series(&[0.0, 0.0, 0.0, 100.0])];
+        cv.heatmap(0.0, 0.0, 100.0, 60.0, &rows);
+        let (idle, hot) = (heat_color(&t, 0.0), t.crit);
+        assert_eq!(px(&cv, 50, 10), idle);
+        assert_eq!(px(&cv, 99, 30), idle, "core 1 is quiet now");
+        assert_eq!(px(&cv, 99, 50), hot, "core 2 is hot at the right edge");
+        assert_eq!(px(&cv, 90, 50), idle);
+        assert_eq!(px(&cv, 94, 30), hot, "core 1 was hot a sample ago");
+        assert_eq!(px(&cv, 2, 30), idle, "no history yet at the far left");
+        assert_eq!(px(&cv, 101, 30), t.bg, "outside stays untouched");
+    }
+
+    #[test]
+    fn heat_strips_cover_every_pixel_row_once_and_merge_when_short_of_pixels() {
+        let a = heat_strips(24, 4);
+        assert_eq!(a.iter().map(|s| (s.y0, s.y1)).collect::<Vec<_>>(), [(0, 6), (6, 12), (12, 18), (18, 24)]);
+        let b = heat_strips(10, 128);
+        assert_eq!(b.len(), 10);
+        assert_eq!((b[0].first, b[9].end), (0, 128));
+        assert!(b.windows(2).all(|w| w[0].end == w[1].first && w[0].y1 == w[1].y0));
+        assert!(heat_strips(0, 5).is_empty() && heat_strips(5, 0).is_empty());
+    }
+
+    #[test]
+    fn merged_strip_shows_the_hottest_core_and_tall_strips_leave_a_gap() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(10, 3, (10, 20), &t);
+        let rows: Vec<Series> = (0..100).map(|i| series(&[if i == 77 { 100.0 } else { 0.0 }])).collect();
+        cv.heatmap(0.0, 0.0, 100.0, 4.0, &rows);
+        assert_eq!(px(&cv, 99, 3), t.crit, "core 77 lands in the last of 4 strips");
+        assert_eq!(px(&cv, 99, 0), heat_color(&t, 0.0));
+        let mut cv = Canvas::new(10, 3, (10, 20), &t);
+        cv.heatmap(0.0, 0.0, 100.0, 40.0, &[series(&[100.0]), series(&[100.0])]);
+        assert_eq!(px(&cv, 99, 18), t.crit);
+        assert_eq!(px(&cv, 99, 19), t.bg, "1px gap between tall strips");
+    }
+
+    #[test]
+    fn heatmap_ignores_degenerate_input() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(4, 2, (10, 20), &t);
+        cv.heatmap(0.0, 0.0, 0.0, 10.0, &[series(&[1.0])]);
+        cv.heatmap(-50.0, -50.0, 500.0, 500.0, &[series(&[f32::NAN, 1e9])]);
+        cv.heatmap(0.0, 0.0, 10.0, 10.0, &[]);
+        cv.heatmap(0.0, 0.0, 10.0, 10.0, &[Series::default()]);
     }
 }

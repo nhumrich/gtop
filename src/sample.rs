@@ -53,8 +53,22 @@ pub struct Cpu {
     pub usage: Series,
     /// Current use per logical core, 0..=100.
     pub cores: Vec<f32>,
+    /// Per logical core, same order as `cores`, oldest first.
+    pub core_history: Vec<Series>,
     pub frequency_mhz: u64,
     pub temperature_c: Option<f32>,
+}
+
+impl Cpu {
+    /// Sets the current per-core use and extends every core's history by one sample.
+    /// A changed core count keeps the history of the cores that remain.
+    pub fn push_cores(&mut self, cores: Vec<f32>) {
+        self.core_history.resize_with(cores.len(), Series::default);
+        for (series, v) in self.core_history.iter_mut().zip(&cores) {
+            series.push(*v);
+        }
+        self.cores = cores;
+    }
 }
 
 /// All sizes are bytes.
@@ -141,4 +155,23 @@ pub struct Details {
     pub write_total: Option<u64>,
     pub cwd: Option<String>,
     pub command: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_cores_keeps_one_series_per_core_and_survives_a_changed_count() {
+        let mut cpu = Cpu::default();
+        cpu.push_cores(vec![10.0, 20.0, 30.0]);
+        cpu.push_cores(vec![11.0, 21.0, 31.0]);
+        assert_eq!(cpu.core_history.len(), 3);
+        assert_eq!(cpu.core_history[1].values().collect::<Vec<_>>(), [20.0, 21.0]);
+        cpu.push_cores(vec![1.0]);
+        assert_eq!((cpu.core_history.len(), cpu.cores.len()), (1, 1));
+        cpu.push_cores(vec![2.0, 3.0]);
+        assert_eq!(cpu.core_history[0].values().collect::<Vec<_>>(), [10.0, 11.0, 1.0, 2.0]);
+        assert_eq!(cpu.core_history[1].values().collect::<Vec<_>>(), [3.0]);
+    }
 }

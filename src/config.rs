@@ -6,7 +6,7 @@ use crate::ui::state::{SortKey, State};
 
 const SORT_NAMES: &str = "cpu, cpu-direct, mem, pid, name, user, threads or command";
 
-pub const KEYS: [&str; 5] = ["sort", "reverse", "interval", "tree", "per_core"];
+pub const KEYS: [&str; 6] = ["sort", "reverse", "interval", "tree", "per_core", "heatmap"];
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
@@ -17,6 +17,7 @@ pub struct Config {
     pub interval: Option<u32>,
     pub tree: bool,
     pub per_core: bool,
+    pub heatmap: bool,
 }
 
 /// `$XDG_CONFIG_HOME/otop/config.toml`, else `~/.config/otop/config.toml`.
@@ -56,6 +57,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, String> {
             "reverse" => out.reverse = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "tree" => out.tree = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "per_core" => out.per_core = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
+            "heatmap" => out.heatmap = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "interval" => {
                 let ms = value.as_integer().ok_or_else(|| bad("expected a whole number of milliseconds"))?;
                 let ms = u32::try_from(ms).ok().filter(|ms| (250..=5000).contains(ms));
@@ -94,6 +96,7 @@ pub fn apply(config: &Config, state: &mut State) {
     }
     state.tree = config.tree;
     state.per_core = config.per_core;
+    state.heatmap = config.heatmap;
 }
 
 #[cfg(test)]
@@ -111,10 +114,10 @@ mod tests {
 
     #[test]
     fn reads_every_key() {
-        let c = p("sort = \"cpu\"\nreverse = true\ninterval = 500\ntree = true\nper_core = true\n").unwrap();
+        let c = p("sort = \"cpu\"\nreverse = true\ninterval = 500\ntree = true\nper_core = true\nheatmap = true\n").unwrap();
         assert_eq!(
             c,
-            Config { sort: Some(SortKey::Cpu), cpu_direct: false, reverse: true, interval: Some(500), tree: true, per_core: true }
+            Config { sort: Some(SortKey::Cpu), cpu_direct: false, reverse: true, interval: Some(500), tree: true, per_core: true, heatmap: true }
         );
     }
 
@@ -156,6 +159,7 @@ mod tests {
             ("reverse = \"yes\"", "reverse"),
             ("tree = 1", "tree"),
             ("per_core = \"x\"", "per_core"),
+            ("heatmap = 1", "heatmap"),
             ("interval = 10", "interval"),
             ("interval = 99999", "interval"),
             ("interval = -5", "interval"),

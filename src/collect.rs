@@ -151,10 +151,11 @@ impl Collector {
             snap.cpu
                 .usage
                 .push(sys.global_cpu_usage().clamp(0.0, 100.0));
-            snap.cpu.cores = cpus
-                .iter()
-                .map(|cpu| cpu.usage().clamp(0.0, 100.0))
-                .collect();
+            snap.cpu.push_cores(
+                cpus.iter()
+                    .map(|cpu| cpu.usage().clamp(0.0, 100.0))
+                    .collect(),
+            );
             snap.cpu.frequency_mhz =
                 mean_u64(&cpus.iter().map(|cpu| cpu.frequency()).collect::<Vec<_>>());
             snap.memory.total = sys.total_memory();

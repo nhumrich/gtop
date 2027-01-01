@@ -26,11 +26,12 @@ Options:
   --size <COLSxROWS>     size for --snapshot (default 160x45)
   --tree                 start in the process tree
   --per-core             show process CPU as a share of one core
+  --heatmap              show the CPU card as a per-core heatmap
   --details              open the detail pane of the first row in --snapshot
   --help                 show this help
   --version              show the version
 
-Settings file keys: sort, reverse, interval, tree, per_core.
+Settings file keys: sort, reverse, interval, tree, per_core, heatmap.
 Flags override the file.
 
 Press ? in the app for the keys.";
@@ -44,6 +45,7 @@ struct Args {
     details: bool,
     tree: bool,
     per_core: bool,
+    heatmap: bool,
 }
 
 enum Parsed {
@@ -52,7 +54,7 @@ enum Parsed {
 }
 
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, per_core: false };
+    let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, per_core: false, heatmap: false };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -63,6 +65,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--details" => out.details = true,
             "--tree" => out.tree = true,
             "--per-core" => out.per_core = true,
+            "--heatmap" => out.heatmap = true,
             "--interval" => {
                 let v = value("--interval")?;
                 let ms: u32 = v.parse().map_err(|_| format!("bad interval: {v}"))?;
@@ -165,6 +168,7 @@ fn initial_state(args: &Args, config: &config::Config) -> State {
     config::apply(config, &mut state);
     state.tree |= args.tree;
     state.per_core |= args.per_core;
+    state.heatmap |= args.heatmap;
     state
 }
 
@@ -437,6 +441,15 @@ mod tests {
         assert_eq!((s.interval_ms, s.tree, s.per_core), (2000, true, false));
         let s = initial_state(&run_args(&["--interval", "500", "--per-core"]), &file);
         assert_eq!((s.interval_ms, s.per_core), (500, true));
+    }
+
+    #[test]
+    fn heatmap_comes_from_the_flag_or_the_file() {
+        let off = config::Config::default();
+        assert!(!initial_state(&run_args(&[]), &off).heatmap);
+        assert!(initial_state(&run_args(&["--heatmap"]), &off).heatmap);
+        let file = config::Config { heatmap: true, ..config::Config::default() };
+        assert!(initial_state(&run_args(&[]), &file).heatmap);
     }
 
     #[test]

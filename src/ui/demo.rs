@@ -18,6 +18,8 @@ impl Rng {
     }
 }
 
+const PINNED: usize = 5;
+
 fn wave(t: f32, period: f32, phase: f32) -> f32 {
     ((t / period + phase).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
 }
@@ -75,10 +77,25 @@ impl Demo {
 
         let cpu = (18.0 + 55.0 * wave(t, 40.0, 0.0) + 15.0 * wave(t, 9.0, 2.0) + noise(&mut self.rng, 8.0)).clamp(2.0, 100.0);
         s.cpu.usage.push(cpu);
-        for (i, c) in s.cpu.cores.iter_mut().enumerate() {
-            let base = cpu * (0.4 + 1.2 * wave(t, 17.0 + i as f32, i as f32));
-            *c = (base + noise(&mut self.rng, 20.0)).clamp(0.0, 100.0);
-        }
+        // One core pinned, one busy core that hops every few samples, the rest quiet.
+        let n = s.cpu.cores.len();
+        let mover = (self.t as usize / 12 * 7) % n;
+        let cores = (0..n)
+            .map(|i| {
+                let quiet = 3.0 + cpu * 0.08 * wave(t, 17.0 + i as f32, i as f32) + noise(&mut self.rng, 5.0);
+                let load = if i == PINNED {
+                    96.0 + noise(&mut self.rng, 6.0)
+                } else if i == mover {
+                    78.0 + noise(&mut self.rng, 20.0)
+                } else if i == (mover + n - 7) % n && self.t % 12 < 3 {
+                    45.0 + noise(&mut self.rng, 20.0)
+                } else {
+                    quiet
+                };
+                load.clamp(0.0, 100.0)
+            })
+            .collect();
+        s.cpu.push_cores(cores);
         s.cpu.frequency_mhz = 3200 + (1900.0 * wave(t, 23.0, 1.0)) as u64;
         s.cpu.temperature_c = Some(44.0 + cpu * 0.35);
 
@@ -183,6 +200,7 @@ fn base() -> Snapshot {
             model: "AMD Ryzen 9 7950X 16-Core Processor".into(),
             usage: Series::default(),
             cores: vec![0.0; 24],
+            core_history: Vec::new(),
             frequency_mhz: 4200,
             temperature_c: Some(60.0),
         },
@@ -241,6 +259,19 @@ mod tests {
         assert_eq!(a.processes, b.processes);
         assert_eq!(a.cpu.cores.len(), 24);
         assert!(a.cpu.usage.values().len() > 100);
+    }
+
+    #[test]
+    fn demo_core_history_is_prefilled_with_a_pinned_core_and_a_mover() {
+        let s = snapshot();
+        assert_eq!(s.cpu.core_history.len(), 24);
+        assert!(s.cpu.core_history.iter().all(|h| h.values().len() == s.cpu.usage.values().len()));
+        let mean = |i: usize| s.cpu.core_history[i].values().sum::<f32>() / s.cpu.core_history[i].values().len() as f32;
+        assert!(mean(PINNED) > 90.0);
+        let hot = |i: usize| s.cpu.core_history[i].values().filter(|v| *v > 70.0).count();
+        assert!((0..24).filter(|i| *i != PINNED && hot(*i) > 0).count() >= 5, "the load visits several cores");
+        assert!((0..24).filter(|i| *i != PINNED).any(|i| mean(i) < 20.0));
+        assert_eq!(s.cpu.core_history[3].last(), s.cpu.cores[3]);
     }
 
     #[test]

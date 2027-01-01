@@ -64,7 +64,7 @@ pub fn render(snap: &Snapshot, state: &State, size: (u16, u16), cell: (u32, u32)
     let mut table_rows = 0;
     for (kind, r) in &plan.cards {
         match kind {
-            Kind::Cpu => panels::cpu(&mut cv, *r, snap),
+            Kind::Cpu => panels::cpu(&mut cv, *r, snap, state.heatmap),
             Kind::Mem => panels::memory(&mut cv, *r, snap),
             Kind::Gpu => panels::gpu(&mut cv, *r, snap),
             Kind::Net => panels::network(&mut cv, *r, snap),
@@ -130,6 +130,10 @@ mod tests {
                 state.update(state::Input::Char(key), &snap);
             }
         }
+        let mut heat = State::new(1000);
+        heat.update(state::Input::Char('h'), &snap);
+        let mut few = snap.clone();
+        few.cpu.push_cores(vec![1.0; 200]);
         let theme = Theme::new(None, None);
         for cols in 0..=200u16 {
             for rows in [0u16, 1, 2, 3, 5, 7, 8, 9, 12, 16, 24, 35, 45, 60] {
@@ -140,6 +144,9 @@ mod tests {
                 for state in [&open, &gone, &tree, &tree_core] {
                     check_text(&render(&snap, state, (cols, rows), (10, 20), &theme));
                 }
+                check_text(&render(&snap, &heat, (cols, rows), (10, 20), &theme));
+                check_text(&render(&few, &heat, (cols, rows), (10, 20), &theme));
+                check_text(&render(&Snapshot::default(), &heat, (cols, rows), (10, 20), &theme));
             }
         }
     }
@@ -197,6 +204,73 @@ mod tests {
         assert!(shows(&state, "cpu lazy"));
         state.update(state::Input::Char('C'), &snap);
         assert!(shows(&state, "cpu direct"));
+    }
+
+    fn cpu_card(snap: &Snapshot, heat: bool, size: (u16, u16), cell: (u32, u32), theme: &Theme) -> (Scene, Rect) {
+        let mut state = State::new(1000);
+        state.heatmap = heat;
+        let s = render(snap, &state, size, cell, theme);
+        let card = layout::plan(size.0, size.1, snap).cards.iter().find(|(k, _)| *k == layout::Kind::Cpu).map(|(_, r)| *r).expect("cpu card");
+        (s, card)
+    }
+
+    #[test]
+    fn heatmap_draws_core_labels_in_the_gutter_and_keeps_the_title() {
+        let snap = demo::snapshot();
+        let theme = Theme::new(None, None);
+        let (s, card) = cpu_card(&snap, true, (160, 45), (10, 20), &theme);
+        let c = panels::content(card);
+        assert!(s.text.iter().any(|r| r.row == c.row && r.text.starts_with("CPU")));
+        let labels: Vec<&Run> = s.text.iter().filter(|r| r.col == c.col && r.row > c.row && r.row < c.bottom()).collect();
+        assert!(labels.len() >= 3 && labels.iter().any(|r| r.text.trim() == "0"), "{labels:?}");
+        let mut rows: Vec<u16> = labels.iter().map(|r| r.row).collect();
+        rows.dedup();
+        assert_eq!(rows.len(), labels.len(), "one label per text row");
+        let nums: Vec<usize> = labels.iter().map(|r| r.text.trim().parse().expect("core number")).collect();
+        assert!(nums.windows(2).all(|w| w[0] < w[1]), "top to bottom, core 0 first: {nums:?}");
+        assert!(s.text.iter().all(|r| !(r.row > c.row && r.row < c.bottom() && r.col >= c.col + 3 && r.col < c.right() && r.text.contains("core"))));
+    }
+
+    #[test]
+    fn heatmap_shows_a_pinned_core_hot_and_the_default_view_is_unchanged() {
+        let snap = demo::snapshot();
+        let theme = Theme::new(None, None);
+        let (heat, card) = cpu_card(&snap, true, (160, 45), (10, 20), &theme);
+        let (line, _) = cpu_card(&snap, false, (160, 45), (10, 20), &theme);
+        assert!(heat.pixmap.data() != line.pixmap.data());
+        let c = panels::content(card);
+        let x = (u32::from(c.right()) - 1) * 10;
+        let hot = (u32::from(c.row) + 1) * 20..(u32::from(c.bottom())) * 20;
+        let crit = hot.filter(|y| {
+            let p = heat.pixmap.pixel(x, *y).expect("pixel");
+            (p.red(), p.green(), p.blue()) == (theme.crit.0, theme.crit.1, theme.crit.2)
+        });
+        assert!(crit.count() >= 3, "the pinned core is a red band at the newest edge");
+        let off = render(&snap, &State::new(1000), (160, 45), (10, 20), &theme);
+        assert_eq!(off.pixmap.data(), line.pixmap.data());
+    }
+
+    #[test]
+    fn heatmap_falls_back_to_the_normal_view_when_too_small_or_without_cores() {
+        let theme = Theme::new(None, None);
+        let snap = demo::snapshot();
+        let mut none = snap.clone();
+        none.cpu.core_history.clear();
+        let (heat, _) = cpu_card(&none, true, (160, 45), (10, 20), &theme);
+        let (line, _) = cpu_card(&none, false, (160, 45), (10, 20), &theme);
+        assert_eq!(heat.pixmap.data(), line.pixmap.data(), "no cores");
+        let mut small = 0;
+        for rows in 6..30u16 {
+            let plan = layout::plan(80, rows, &snap);
+            let Some((_, card)) = plan.cards.iter().find(|(k, _)| *k == Kind::Cpu) else { continue };
+            if panels::content(*card).rows < 4 {
+                small += 1;
+                let (heat, _) = cpu_card(&snap, true, (80, rows), (10, 20), &theme);
+                let (line, _) = cpu_card(&snap, false, (80, rows), (10, 20), &theme);
+                assert_eq!(heat.pixmap.data(), line.pixmap.data(), "80x{rows}");
+            }
+        }
+        assert!(small > 0, "a size with a tiny CPU card exists");
     }
 
     #[test]
