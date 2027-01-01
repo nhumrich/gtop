@@ -33,7 +33,8 @@ pub fn fit(c: Rect) -> Fit {
     let avail = c.rows.saturating_sub(CHROME + MIN_LIST);
     match avail {
         10.. => Fit { form: Form::Full, rows: avail.min(11) },
-        5.. => Fit { form: Form::Mid, rows: avail.min(7) },
+        6.. => Fit { form: Form::Mid, rows: avail.min(8) },
+        4.. => Fit { form: Form::Compact, rows: 4 },
         2.. => Fit { form: Form::Compact, rows: 2 },
         _ => Fit { form: Form::TooSmall, rows: 0 },
     }
@@ -58,6 +59,10 @@ fn line(cv: &mut Canvas, col: u16, row: u16, width: u16, pieces: &[Piece]) {
         at += sep;
         at += cv.segs(at, row, &segs);
     }
+}
+
+fn pct1(v: f32) -> String {
+    format!("{:.1}%", v.max(0.0))
 }
 
 fn pair(cv: &Canvas, label: &str, value: String) -> Piece {
@@ -140,8 +145,11 @@ pub fn draw(cv: &mut Canvas, card: Rect, c: Rect, fit: Fit, pane: &Pane, snap: &
     let cpu = pane.cpu.last();
     let cpu_piece = vec![
         ("CPU ".to_owned(), cv.style(t.dim)),
-        (format::percent(cpu), cv.bold(t.level(cpu, t.cpu))),
+        (pct1(cpu), cv.bold(t.level(cpu, t.cpu))),
     ];
+    // Padding above and below keeps text off the lifted edge.
+    let pad = u16::from(fit.rows >= 4);
+    let top = top + if fit.form == Form::Full { 0 } else { pad };
     let cwd = or_dash(d.cwd.as_deref(), str::to_owned);
     match fit.form {
         Form::Full => full(cv, c, top + 1, fit.rows - 2, head, d, pane, snap, &cwd),
@@ -149,9 +157,14 @@ pub fn draw(cv: &mut Canvas, card: Rect, c: Rect, fit: Fit, pane: &Pane, snap: &
             line(cv, c.col, top, c.cols, &[head]);
             line(cv, c.col, top + 1, c.cols, &info(cv, d));
             line(cv, c.col, top + 2, c.cols, &numbers(cv, cpu_piece, d, snap));
-            cv.put(c.col, top + 3, "cwd", cv.style(t.dim));
-            cv.put_fit(c.col + 4, top + 3, c.cols.saturating_sub(4), &cwd, cv.style(t.fg));
-            command(cv, c, top + 4, fit.rows - 4, d);
+            let inner = fit.rows.saturating_sub(2 * pad);
+            let mut at = top + 3;
+            if inner >= 5 {
+                cv.put(c.col, at, "cwd", cv.style(t.dim));
+                cv.put_fit(c.col + 4, at, c.cols.saturating_sub(4), &cwd, cv.style(t.fg));
+                at += 1;
+            }
+            command(cv, c, at, (top + inner).saturating_sub(at), d);
         }
         _ => {
             let mut first = vec![head];
@@ -192,7 +205,7 @@ fn full(cv: &mut Canvas, c: Rect, top: u16, rows: u16, head: Piece, d: &Details,
     let cpu = pane.cpu.last();
     let left = if c.cols >= 66 { 40 } else { c.cols };
     let rows4 = [
-        vec![("CPU    ".to_owned(), cv.style(t.dim)), (format::percent(cpu), cv.bold(t.level(cpu, t.cpu)))],
+        vec![("CPU    ".to_owned(), cv.style(t.dim)), (pct1(cpu), cv.bold(t.level(cpu, t.cpu)))],
         vec![("MEM    ".to_owned(), cv.style(t.dim)), (mem_text(d, snap), cv.style(t.fg))],
         vec![("READ   ".to_owned(), cv.style(t.dim)), (io_text(d.read_rate, d.read_total), cv.style(t.fg))],
         vec![("WRITE  ".to_owned(), cv.style(t.dim)), (io_text(d.write_rate, d.write_total), cv.style(t.fg))],

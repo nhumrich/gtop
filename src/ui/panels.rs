@@ -604,7 +604,7 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
     for (i, p) in view.iter().enumerate().skip(scroll).take(page) {
         let row = head + 1 + (i - scroll) as u16;
         if state.selected.is_some() && i == selected {
-            cv.row_highlight(Rect::new(card.col, row, card.cols, 1).inset(0, 0), t.card_hi);
+            cv.row_highlight(Rect::new(card.col + 1, row, card.cols.saturating_sub(2), 1), t.card_hi);
         }
         cv.hits.push((Rect::new(card.col, row, card.cols, 1), Hit::Row(p.pid)));
         for col in &cols {

@@ -160,6 +160,37 @@ mod tests {
     }
 
     #[test]
+    fn selected_row_highlight_stays_inside_the_card() {
+        let (snap, mut state) = with_pane(false);
+        let theme = Theme::new(None, None);
+        state.update(state::Input::Enter, &snap);
+        state.update(state::Input::Down, &snap);
+        let s = render(&snap, &state, (120, 35), (10, 20), &theme);
+        let card = layout::plan(120, 35, &snap).table().expect("table");
+        let hit = s.hits.iter().find_map(|(r, h)| matches!(h, Hit::Row(p) if Some(*p) == state.selected).then_some(*r)).expect("selected row");
+        let y = u32::from(hit.row) * 20 + 10;
+        let at = |col: u16, dx: u32| s.pixmap.pixel(u32::from(col) * 10 + dx, y).map(|p| (p.red(), p.green(), p.blue()));
+        let hi = (theme.card_hi.0, theme.card_hi.1, theme.card_hi.2);
+        assert_eq!(at(card.col + 5, 0), Some(hi), "highlight shows in the card");
+        assert_ne!(at(card.col, 2), Some(hi), "not past the left edge");
+        assert_ne!(at(card.right() - 1, 8), Some(hi), "not past the right edge");
+    }
+
+    #[test]
+    fn mid_pane_has_padding_and_one_decimal_cpu() {
+        let (snap, state) = with_pane(false);
+        let s = render(&snap, &state, (120, 35), (10, 20), &Theme::new(None, None));
+        let card = layout::plan(120, 35, &snap).table().expect("table");
+        let c = panels::content(card);
+        let pane = detail::fit(c);
+        assert_eq!(pane.form, detail::Form::Mid);
+        let inside = || s.text.iter().filter(|r| r.row > c.row && r.row < c.row + 1 + pane.rows).map(|r| r.row);
+        assert_eq!(inside().min(), Some(c.row + 2), "one blank row above the title");
+        assert_eq!(inside().max(), Some(c.row + pane.rows - 1), "one blank row below the text");
+        assert!(s.text.iter().any(|r| r.text.ends_with('%') && r.text.contains('.') && r.text.chars().next().is_some_and(|c| c.is_ascii_digit())));
+    }
+
+    #[test]
     fn pane_shows_facts_and_dashes_for_hidden_values() {
         let (snap, state) = with_pane(false);
         let s = render(&snap, &state, (160, 45), (10, 20), &Theme::new(None, None));
