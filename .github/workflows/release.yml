@@ -32,7 +32,7 @@ jobs:
         run: |
           name="gtop-$GITHUB_REF_NAME-$TARGET"
           mkdir "$name"
-          cp "target/$TARGET/release/gtop" README.md "$name/"
+          cp "target/$TARGET/release/gtop" README.md LICENSE "$name/"
           strip "$name/gtop"
           "$name/gtop" --version
           "$name/gtop" --snapshot /tmp/check.svg

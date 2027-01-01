@@ -99,3 +99,7 @@ Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and com
     git push origin main v0.1.0
 
 GitHub Actions tests and builds the binaries, then creates the release.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
