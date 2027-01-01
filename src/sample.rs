@@ -1,0 +1,140 @@
+//! Plain data passed from the collector to the UI. No I/O here, so UI tests can build any state.
+
+use std::collections::VecDeque;
+
+/// Samples kept per series. The graph shows the newest ones that fit.
+pub const HISTORY: usize = 600;
+
+#[derive(Debug, Clone, Default)]
+pub struct Series(VecDeque<f32>);
+
+impl Series {
+    pub fn push(&mut self, value: f32) {
+        if self.0.len() == HISTORY {
+            self.0.pop_front();
+        }
+        self.0.push_back(value);
+    }
+
+    /// Oldest first.
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = f32> + ExactSizeIterator + '_ {
+        self.0.iter().copied()
+    }
+
+    pub fn last(&self) -> f32 {
+        self.0.back().copied().unwrap_or(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub host: Host,
+    pub cpu: Cpu,
+    pub memory: Memory,
+    /// Empty when the machine has no readable GPU.
+    pub gpus: Vec<Gpu>,
+    pub network: Network,
+    pub disks: Vec<Disk>,
+    pub processes: Vec<Process>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Host {
+    pub name: String,
+    pub kernel: String,
+    pub uptime_secs: u64,
+    pub load: [f64; 3],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Cpu {
+    pub model: String,
+    /// Total use, 0..=100.
+    pub usage: Series,
+    /// Current use per logical core, 0..=100.
+    pub cores: Vec<f32>,
+    pub frequency_mhz: u64,
+    pub temperature_c: Option<f32>,
+}
+
+/// All sizes are bytes.
+#[derive(Debug, Clone, Default)]
+pub struct Memory {
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
+    pub cached: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    /// Used memory, 0..=100.
+    pub usage: Series,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Gpu {
+    pub name: String,
+    /// 0..=100.
+    pub usage: Series,
+    pub vram_total: u64,
+    pub vram_used: u64,
+    pub temperature_c: Option<f32>,
+    pub power_w: Option<f32>,
+}
+
+/// Rates are bytes per second, summed over physical interfaces.
+#[derive(Debug, Clone, Default)]
+pub struct Network {
+    /// The interface with the most traffic.
+    pub interface: String,
+    pub down: Series,
+    pub up: Series,
+    pub total_down: u64,
+    pub total_up: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Disk {
+    pub mount: String,
+    pub total: u64,
+    pub used: u64,
+    /// Bytes per second.
+    pub read: f64,
+    pub write: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Process {
+    pub pid: u32,
+    pub parent: Option<u32>,
+    pub name: String,
+    pub command: String,
+    pub user: String,
+    /// Share of the whole machine, 0..=100.
+    pub cpu: f32,
+    pub memory: u64,
+}
+
+/// Extra facts about one process. Read on demand, never in the normal sample.
+/// `None` marks a value the kernel hid from us, for example another user's io counters.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Details {
+    pub pid: u32,
+    /// Process start in clock ticks since boot. A new process with a reused pid has a new value.
+    pub start: u64,
+    pub name: String,
+    /// Words such as "running" or "sleeping".
+    pub state: String,
+    pub user: String,
+    pub parent: Option<(u32, String)>,
+    pub elapsed_secs: Option<u64>,
+    pub threads: Option<u32>,
+    /// Resident memory in bytes.
+    pub memory: u64,
+    /// Bytes per second. `None` until two reads exist.
+    pub read_rate: Option<f64>,
+    pub write_rate: Option<f64>,
+    pub read_total: Option<u64>,
+    pub write_total: Option<u64>,
+    pub cwd: Option<String>,
+    pub command: String,
+}

@@ -1,0 +1,266 @@
+//! The screen: `render` turns a snapshot and the input state into pixels plus text runs.
+
+pub mod demo;
+pub mod detail;
+pub mod draw;
+pub mod format;
+pub mod layout;
+pub mod panels;
+pub mod state;
+pub mod svg;
+pub mod theme;
+
+use crate::sample::Snapshot;
+use draw::{Canvas, Rect, Run};
+use layout::Kind;
+use state::{Hit, Mode, State};
+use theme::Theme;
+
+pub struct Scene {
+    pub pixmap: tiny_skia::Pixmap,
+    pub text: Vec<Run>,
+    pub hits: Vec<(Rect, Hit)>,
+    pub cols: u16,
+    pub rows: u16,
+    pub cell: (u32, u32),
+    /// Process rows that fit on screen.
+    #[allow(dead_code)]
+    pub table_rows: usize,
+}
+
+impl Scene {
+    pub fn hit_at(&self, col: u16, row: u16) -> Option<Hit> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(col, row)).map(|(_, h)| *h)
+    }
+}
+
+/// What the table shows at this size: list rows, and the sortable columns that fit.
+pub struct TableFit {
+    pub page: usize,
+    pub sorts: Vec<state::SortKey>,
+}
+
+pub fn table_fit(cols: u16, rows: u16, snap: &Snapshot, pane_open: bool) -> TableFit {
+    let Some(card) = layout::plan(cols, rows, snap).table() else {
+        return TableFit { page: 1, sorts: Vec::new() };
+    };
+    let c = panels::content(card);
+    let pane = if pane_open { detail::fit(c).rows } else { 0 };
+    TableFit { page: usize::from(c.rows.saturating_sub(2 + pane)).max(1), sorts: panels::sortable(c.cols) }
+}
+
+pub fn render(snap: &Snapshot, state: &State, size: (u16, u16), cell: (u32, u32), theme: &Theme) -> Scene {
+    let (cols, rows) = size;
+    let cell = (cell.0.max(1), cell.1.max(1));
+    let mut cv = Canvas::new(cols, rows, cell, theme);
+    let plan = layout::plan(cols, rows, snap);
+    for (_, r) in &plan.cards {
+        cv.card(*r);
+    }
+    if let Some(r) = plan.header {
+        panels::header(&mut cv, r, snap, state);
+    }
+    let mut table_rows = 0;
+    for (kind, r) in &plan.cards {
+        match kind {
+            Kind::Cpu => panels::cpu(&mut cv, *r, snap),
+            Kind::Mem => panels::memory(&mut cv, *r, snap),
+            Kind::Gpu => panels::gpu(&mut cv, *r, snap),
+            Kind::Net => panels::network(&mut cv, *r, snap),
+            Kind::Disk => panels::disks(&mut cv, *r, snap),
+            Kind::Table => table_rows = panels::table(&mut cv, *r, snap, state),
+        }
+    }
+    if let Some(r) = plan.footer {
+        panels::footer(&mut cv, r, state);
+    }
+    let screen = Rect::new(0, 0, cols, rows);
+    match &state.mode {
+        Mode::Help => panels::help(&mut cv, screen),
+        Mode::Confirm { pid, name, force } => panels::confirm(&mut cv, screen, *pid, name, *force),
+        _ => {}
+    }
+    Scene { pixmap: cv.pm, text: cv.runs, hits: cv.hits, cols, rows, cell, table_rows }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(cols: u16, rows: u16, state: &State) -> Scene {
+        render(&demo::snapshot(), state, (cols, rows), (10, 20), &Theme::new(None, None))
+    }
+
+    fn check_text(s: &Scene) {
+        let screen = Rect::new(0, 0, s.cols, s.rows);
+        for (i, a) in s.text.iter().enumerate() {
+            let ra = Rect::new(a.col, a.row, a.width(), 1);
+            assert!(ra.right() <= screen.right() && ra.row < s.rows, "{}x{}: {a:?} out of bounds", s.cols, s.rows);
+            assert!(!a.text.chars().any(char::is_control), "control char in {a:?}");
+            for b in &s.text[i + 1..] {
+                assert!(!ra.intersects(Rect::new(b.col, b.row, b.width(), 1)), "{}x{}: {a:?} overlaps {b:?}", s.cols, s.rows);
+            }
+        }
+    }
+
+    /// A state with the first row open in the pane, and a snapshot that has it.
+    fn with_pane(exited: bool) -> (Snapshot, State) {
+        let demo = demo::Demo::new();
+        let snap = demo.snap.clone();
+        let mut state = State::new(1000);
+        state.update(state::Input::Enter, &snap);
+        let pid = state.pane.as_ref().map(|p| p.pid).expect("pane");
+        state.set_details(pid, demo.details(pid));
+        if exited {
+            state.set_details(pid, None);
+        }
+        (snap, state)
+    }
+
+    #[test]
+    fn every_size_renders_without_panic_and_text_stays_clean() {
+        let plain = State::new(1000);
+        let (snap, open) = with_pane(false);
+        let (_, gone) = with_pane(true);
+        let theme = Theme::new(None, None);
+        for cols in 0..=200u16 {
+            for rows in [0u16, 1, 2, 3, 5, 7, 8, 9, 12, 16, 24, 35, 45, 60] {
+                if cols % 7 != 0 && cols > 40 && cols != 80 && cols != 120 && cols != 160 && cols != 200 {
+                    continue;
+                }
+                check_text(&scene(cols, rows, &plain));
+                for state in [&open, &gone] {
+                    check_text(&render(&snap, state, (cols, rows), (10, 20), &theme));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pane_leaves_three_list_rows_and_hit_tests_match() {
+        let (snap, mut state) = with_pane(false);
+        let theme = Theme::new(None, None);
+        for (cols, rows) in [(80, 24), (70, 50), (120, 35), (160, 45), (200, 60), (100, 30), (90, 20)] {
+            let fit = table_fit(cols, rows, &snap, true);
+            state.set_page(fit.page);
+            let s = render(&snap, &state, (cols, rows), (10, 20), &theme);
+            let card = layout::plan(cols, rows, &snap).table().expect("table");
+            let c = panels::content(card);
+            let pane = detail::fit(c);
+            if pane.form != detail::Form::TooSmall {
+                assert!(fit.page >= 3, "{cols}x{rows}: {} rows", fit.page);
+            }
+            assert_eq!(s.table_rows, fit.page, "{cols}x{rows}");
+            let header = s.hits.iter().find_map(|(r, h)| matches!(h, Hit::Header(_)).then_some(r.row)).expect("header");
+            assert_eq!(header, c.row + 1 + pane.rows, "{cols}x{rows}: header sits below the pane");
+            let rows_hit: Vec<u16> = s.hits.iter().filter(|(_, h)| matches!(h, Hit::Row(_))).map(|(r, _)| r.row).collect();
+            assert!(rows_hit.iter().all(|r| *r > header), "{cols}x{rows}");
+            assert_eq!(rows_hit.len(), fit.page.min(snap.processes.len()), "{cols}x{rows}");
+        }
+    }
+
+    #[test]
+    fn pane_shows_facts_and_dashes_for_hidden_values() {
+        let (snap, state) = with_pane(false);
+        let s = render(&snap, &state, (160, 45), (10, 20), &Theme::new(None, None));
+        let all: Vec<&str> = s.text.iter().map(|r| r.text.as_str()).collect();
+        for word in ["pid", "user", "parent", "threads", "READ", "WRITE", "cwd", "cmd"] {
+            assert!(all.iter().any(|t| t.contains(word)), "{word} missing");
+        }
+        // A root-owned process hides its io and cwd.
+        let demo = demo::Demo::new();
+        let hidden = demo.snap.processes.iter().find(|p| p.user == "root").expect("root process").pid;
+        let mut state = State::new(1000);
+        state.update(state::Input::Click(Hit::Row(hidden)), &snap);
+        state.update(state::Input::Enter, &snap);
+        state.set_details(hidden, demo.details(hidden));
+        let s = render(&snap, &state, (160, 45), (10, 20), &Theme::new(None, None));
+        assert!(s.text.iter().any(|r| r.text == "-"), "a hidden value shows a dash");
+    }
+
+    #[test]
+    fn exited_pane_says_so_and_small_windows_get_a_notice() {
+        let (snap, gone) = with_pane(true);
+        let s = render(&snap, &gone, (160, 45), (10, 20), &Theme::new(None, None));
+        assert!(s.text.iter().any(|r| r.text.contains("exited")));
+        let (snap, open) = with_pane(false);
+        let s = render(&snap, &open, (80, 10), (10, 20), &Theme::new(None, None));
+        assert!(s.text.iter().any(|r| r.text.contains("too small")));
+    }
+
+    #[test]
+    fn overlays_render_at_all_small_sizes() {
+        let snap = demo::snapshot();
+        let theme = Theme::new(None, None);
+        for mode in [
+            Mode::Help,
+            Mode::Filter,
+            Mode::Confirm { pid: 42, name: "evil\x1bname".into(), force: true },
+        ] {
+            for (cols, rows) in [(1, 1), (5, 3), (20, 8), (30, 10), (80, 24), (70, 50), (200, 60)] {
+                let mut state = State::new(1000);
+                state.mode = mode.clone();
+                state.filter = "abc".into();
+                check_text(&render(&snap, &state, (cols, rows), (10, 20), &theme));
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_hides_text_underneath() {
+        let mut state = State::new(1000);
+        state.mode = Mode::Help;
+        let s = scene(120, 35, &state);
+        let help = s.text.iter().find(|r| r.text == "Keys").expect("help title");
+        let area = Rect::new(help.col, help.row, 20, 10);
+        let under = s.text.iter().filter(|r| r.row > help.row && r.row < help.row + 10 && r.col < area.right() && r.col + r.width() > area.col);
+        for r in under {
+            assert!(r.col >= help.col, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn table_reports_its_rows_and_hits() {
+        let state = State::new(1000);
+        let s = scene(120, 35, &state);
+        assert!(s.table_rows >= 5);
+        assert_eq!(table_fit(120, 35, &demo::snapshot(), false).page, s.table_rows);
+        let first = s.hits.iter().find_map(|(r, h)| matches!(h, Hit::Row(_)).then_some(*r)).expect("rows");
+        assert!(matches!(s.hit_at(first.col + 3, first.row), Some(Hit::Row(_))));
+        assert!(s.hits.iter().any(|(_, h)| matches!(h, Hit::Header(state::SortKey::Cpu))));
+    }
+
+    #[test]
+    fn hostile_names_never_reach_the_text_layer() {
+        let mut state = State::new(1000);
+        state.sort = state::SortKey::Pid;
+        state.desc = false;
+        let s = scene(160, 45, &state);
+        assert!(s.text.iter().any(|r| r.text.contains("evilname") || r.text.contains("evil[31mname")));
+    }
+
+    #[test]
+    fn pixmap_matches_cell_grid() {
+        let s = scene(37, 11, &State::new(1000));
+        assert_eq!((s.pixmap.width(), s.pixmap.height()), (370, 220));
+    }
+
+    /// Run with `cargo test --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn render_200x60_timing() {
+        let snap = demo::snapshot();
+        let (state, theme) = (State::new(1000), Theme::new(None, None));
+        let n = 50;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(render(&snap, &state, (200, 60), (20, 40), &theme));
+        }
+        println!("render 200x60 @20x40: {:?} per frame", start.elapsed() / n);
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(render(&snap, &state, (200, 60), (10, 20), &theme));
+        }
+        println!("render 200x60 @10x20: {:?} per frame", start.elapsed() / n);
+    }
+}

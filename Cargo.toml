@@ -1,0 +1,10 @@
+[package]
+name = "gtop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rustix = { version = "1.1.7", features = ["param", "process"] }
+sysinfo = "0.40.5"
+tgk = { version = "0.2.1", default-features = false }
+tiny-skia = "0.12.0"

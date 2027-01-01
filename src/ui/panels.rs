@@ -1,0 +1,733 @@
+//! One function per card. Each draws inside its cell rectangle and degrades when it is short.
+
+use super::draw::{Canvas, Grow, Rect, Style};
+use super::detail;
+use super::format;
+use super::layout;
+use super::state::{Hit, Mode, SortKey, State};
+use super::theme::Rgb;
+use crate::sample::{Disk, Gpu, Series, Snapshot};
+
+/// Text area of a card.
+pub(super) fn content(card: Rect) -> Rect {
+    let pad = if card.cols >= 24 { 2 } else { 1 };
+    card.inset(pad, u16::from(card.rows >= 5))
+}
+
+pub(super) fn norm(series: &Series, max: f32) -> Vec<f32> {
+    series.values().map(|v| v / max).collect()
+}
+
+fn gap(cv: &Canvas) -> f32 {
+    2.0 * cv.s
+}
+
+pub fn header(cv: &mut Canvas, r: Rect, snap: &Snapshot, state: &State) {
+    cv.clip = r;
+    let t = cv.theme.clone();
+    let (dim, val) = (cv.style(t.dim), cv.style(t.fg));
+    let mut right = String::new();
+    let mut right_style = dim;
+    if state.paused {
+        right = "paused".to_owned();
+        right_style = cv.bold(t.warn);
+    } else {
+        right.push_str(&format::interval(state.interval_ms));
+    }
+    let right_w = tgk::TextLayer::width_of(&right);
+    let pad = 2;
+    let mut col = pad;
+    let end = r.cols.saturating_sub(pad + right_w + 2);
+    let pieces: Vec<Vec<(String, Style)>> = vec![
+        vec![("gtop".into(), cv.bold(t.fg))],
+        vec![(snap.host.name.clone(), val)],
+        vec![(snap.host.kernel.clone(), dim)],
+        vec![("up ".into(), dim), (format::uptime(snap.host.uptime_secs), val)],
+        vec![
+            ("load ".into(), dim),
+            (format!("{:.2} {:.2} {:.2}", snap.host.load[0], snap.host.load[1], snap.host.load[2]), val),
+        ],
+    ];
+    for (i, piece) in pieces.iter().enumerate() {
+        let segs: Vec<(&str, Style)> = piece.iter().map(|(s, st)| (s.as_str(), *st)).collect();
+        let w = Canvas::segs_width(&segs) + if i > 0 { 3 } else { 0 };
+        if piece[0].0.is_empty() || col + w > end {
+            if i == 0 {
+                continue;
+            }
+            break;
+        }
+        if i > 0 {
+            col += 3;
+        }
+        col += cv.segs(col, r.row, &segs);
+    }
+    cv.segs_right(r.cols.saturating_sub(pad), r.row, &[(&right, right_style)]);
+}
+
+pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
+    cv.clip = r;
+    let t = cv.theme.clone();
+    let (dim, key) = (cv.style(t.dim), cv.bold(t.fg));
+    if let Some(n) = &state.notice {
+        let c = if n.ok { t.gpu } else { t.crit };
+        let mark = if n.ok { "\u{2713} " } else { "\u{2717} " };
+        cv.put(2, r.row, mark, cv.bold(c));
+        cv.put_fit(4, r.row, r.cols.saturating_sub(6), &n.text, cv.style(t.fg));
+        return;
+    }
+    let hints: &[(&str, &str)] = match &state.mode {
+        Mode::Filter => &[("type", "filter"), ("Enter", "keep"), ("Esc", "clear")],
+        Mode::Confirm { .. } => &[("y", "confirm"), ("any key", "cancel")],
+        Mode::Help => &[("any key", "close")],
+        Mode::Normal => &[
+            ("j/k", "move"),
+            ("/", "filter"),
+            ("\u{2190}/\u{2192}", "sort"),
+            ("Enter", "details"),
+            ("x", "term"),
+            ("X", "kill"),
+            ("space", "pause"),
+            ("+/-", "rate"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+    };
+    // Quit and help stay visible at any width; the rest drop from the right.
+    let priority = |k: &str| match k {
+        "q" => 0,
+        "?" => 1,
+        "j/k" => 2,
+        "/" => 3,
+        "\u{2190}/\u{2192}" => 4,
+        "Enter" => 5,
+        "x" => 6,
+        "X" => 7,
+        "space" => 8,
+        _ => 9,
+    };
+    let mut order: Vec<usize> = (0..hints.len()).collect();
+    order.sort_by_key(|i| priority(hints[*i].0));
+    let limit = r.cols.saturating_sub(4);
+    let (mut keep, mut used) = (vec![false; hints.len()], 0u16);
+    for i in order {
+        let (k, d) = hints[i];
+        let w = tgk::TextLayer::width_of(k) + 1 + tgk::TextLayer::width_of(d) + 3;
+        if used + w <= limit + 3 {
+            keep[i] = true;
+            used += w;
+        }
+    }
+    let mut col = 2u16;
+    for (i, (k, d)) in hints.iter().enumerate().filter(|(i, _)| keep[*i]) {
+        let sep = if col > 2 { 3 } else { 0 };
+        let _ = i;
+        col += sep;
+        col += cv.segs(col, r.row, &[(k, key), (" ", dim), (d, dim)]);
+    }
+}
+
+pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
+    let c = content(card);
+    cv.clip = c;
+    if c.rows == 0 {
+        return;
+    }
+    let t = cv.theme.clone();
+    let cpu = &snap.cpu;
+    let now = cpu.usage.last();
+    let accent = t.level(now, t.cpu);
+    let mut right: Vec<(String, Style)> = vec![
+        (format!("{:.2}", cpu.frequency_mhz as f64 / 1000.0), cv.bold(t.fg)),
+        (" GHz".into(), cv.style(t.dim)),
+    ];
+    if let Some(temp) = cpu.temperature_c {
+        right.push(("   ".into(), cv.style(t.dim)));
+        right.push((format!("{temp:.0}"), cv.bold(t.fg)));
+        right.push(("\u{b0}C".into(), cv.style(t.dim)));
+    }
+    if cpu.frequency_mhz == 0 {
+        right.drain(..2);
+    }
+    let right_segs: Vec<(&str, Style)> = right.iter().map(|(s, st)| (s.as_str(), *st)).collect();
+    let right_w = Canvas::segs_width(&right_segs);
+    let row = c.row;
+    let used = cv.segs(c.col, row, &[("CPU  ", cv.bold(t.fg)), (&format::percent(now), cv.bold(accent))]);
+    let model_room = c.cols.saturating_sub(used + right_w + 4);
+    if model_room >= 10 {
+        cv.put_fit(c.col + used + 3, row, model_room, &cpu.model, cv.style(t.dim));
+    }
+    cv.segs_right(c.right(), row, &right_segs);
+
+    let n = cpu.cores.len();
+    let want_core_rows = layout::core_rows(c.cols, n);
+    let body = c.rows - 1;
+    let show_cores = n > 0 && body >= want_core_rows + 3;
+    let cores_rows = if show_cores { want_core_rows } else { 0 };
+    let graph_rows = body - cores_rows;
+    if graph_rows >= 2 {
+        let (x, y) = cv.px(c.col, c.row + 1);
+        let (w, h) = (f32::from(c.cols) * cv.cw, f32::from(graph_rows) * cv.ch - gap(cv));
+        cv.grid(x, y, w, h);
+        cv.graph(x, y, w, h, &norm(&cpu.usage, 100.0), accent, Grow::Up);
+    }
+    if show_cores {
+        core_grid(cv, c, c.row + 1 + graph_rows, &cpu.cores);
+    }
+}
+
+fn core_grid(cv: &mut Canvas, c: Rect, top: u16, cores: &[f32]) {
+    let t = cv.theme.clone();
+    let ncols = layout::core_columns(c.cols, cores.len());
+    let spacing = 2u16;
+    let cell_w = (c.cols - spacing * (ncols as u16 - 1)) / ncols as u16;
+    let label_w = format!("{}", cores.len() - 1).len() as u16;
+    for (i, pct) in cores.iter().enumerate() {
+        let col = c.col + (i % ncols) as u16 * (cell_w + spacing);
+        let row = top + (i / ncols) as u16;
+        let bar_col = col + label_w + 1;
+        let text_w = 3;
+        let bar_w = cell_w.saturating_sub(label_w + 1 + text_w + 1);
+        cv.put(col, row, &format::pad_left(&i.to_string(), label_w as usize), cv.style(t.dim));
+        cv.bar(bar_col, row, bar_w, 0.34, pct / 100.0, t.level(*pct, t.cpu), 0.0);
+        cv.put(
+            bar_col + bar_w + 1,
+            row,
+            &format::pad_left(&format!("{:.0}", pct.clamp(0.0, 100.0)), text_w as usize),
+            cv.style(t.fg),
+        );
+    }
+}
+
+pub fn memory(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
+    let c = content(card);
+    cv.clip = c;
+    if c.rows == 0 {
+        return;
+    }
+    let t = cv.theme.clone();
+    let m = &snap.memory;
+    let pct = if m.total > 0 { m.used as f32 / m.total as f32 * 100.0 } else { 0.0 };
+    let accent = t.level(pct, t.mem);
+    let used = cv.segs(c.col, c.row, &[("Memory  ", cv.bold(t.fg)), (&format::percent(pct), cv.bold(accent))]);
+    let right = [
+        (&*format::bytes(m.used), cv.bold(t.fg)),
+        (" / ", cv.style(t.dim)),
+        (&*format::bytes(m.total), cv.style(t.dim)),
+    ];
+    if c.cols > used + Canvas::segs_width(&right) + 2 {
+        cv.segs_right(c.right(), c.row, &right);
+    }
+    if c.rows < 2 {
+        return;
+    }
+    let frac = if m.total > 0 { m.used as f32 / m.total as f32 } else { 0.0 };
+    let ghost = if m.total > 0 { m.cached as f32 / m.total as f32 } else { 0.0 };
+    cv.bar(c.col, c.row + 1, c.cols, 0.42, frac, accent, ghost);
+
+    let extra = (c.rows - 2).min(2);
+    let graph_rows = (c.rows - 2 - extra).checked_sub(0).filter(|g| *g >= 3).unwrap_or(0);
+    if graph_rows > 0 {
+        let (x, y) = cv.px(c.col, c.row + 2);
+        let (w, h) = (f32::from(c.cols) * cv.cw, f32::from(graph_rows) * cv.ch - gap(cv));
+        cv.grid(x, y + gap(cv), w, h - gap(cv));
+        cv.graph(x, y + gap(cv), w, h - gap(cv), &norm(&m.usage, 100.0), accent, Grow::Up);
+    }
+    let text_row = c.row + 2 + graph_rows;
+    if extra >= 1 {
+        let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
+        let cached = format::bytes(m.cached);
+        let avail = format::bytes(m.available);
+        let w = cv.segs(c.col, text_row, &[("Cached ", dim), (&cached, val)]);
+        if c.cols > w + 22 {
+            cv.segs_right(c.right(), text_row, &[("Available ", dim), (&avail, val)]);
+        }
+    }
+    if extra >= 2 {
+        let row = text_row + 1;
+        let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
+        if m.swap_total == 0 {
+            cv.segs(c.col, row, &[("Swap ", dim), ("off", dim)]);
+        } else {
+            let sf = m.swap_used as f32 / m.swap_total as f32;
+            let right_txt = format!("{} / {}", format::bytes(m.swap_used), format::bytes(m.swap_total));
+            let right_w = tgk::TextLayer::width_of(&right_txt);
+            cv.put(c.col, row, "Swap", dim);
+            let bar_col = c.col + 6;
+            if c.cols > 6 + right_w + 6 {
+                cv.bar(bar_col, row, c.cols - 6 - right_w - 1, 0.3, sf, t.level(sf * 100.0, t.mem), 0.0);
+                cv.put(c.right() - right_w, row, &right_txt, val);
+            } else {
+                cv.put_right(c.right(), row, c.cols.saturating_sub(5), &right_txt, val);
+            }
+        }
+    }
+}
+
+pub fn gpu(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
+    let c = content(card);
+    cv.clip = c;
+    let Some(main) = snap.gpus.first() else { return };
+    if c.rows == 0 {
+        return;
+    }
+    let t = cv.theme.clone();
+    let now = main.usage.last();
+    let accent = t.level(now, t.gpu);
+    let mut right: Vec<(String, Style)> = Vec::new();
+    if let Some(w) = main.power_w {
+        right.push((format!("{w:.0}"), cv.bold(t.fg)));
+        right.push((" W".into(), cv.style(t.dim)));
+    }
+    if let Some(temp) = main.temperature_c {
+        if !right.is_empty() {
+            right.push(("   ".into(), cv.style(t.dim)));
+        }
+        right.push((format!("{temp:.0}"), cv.bold(t.fg)));
+        right.push(("\u{b0}C".into(), cv.style(t.dim)));
+    }
+    let right_segs: Vec<(&str, Style)> = right.iter().map(|(s, st)| (s.as_str(), *st)).collect();
+    let right_w = Canvas::segs_width(&right_segs);
+    let used = cv.segs(c.col, c.row, &[("GPU  ", cv.bold(t.fg)), (&format::percent(now), cv.bold(accent))]);
+    let room = c.cols.saturating_sub(used + right_w + 4);
+    if room >= 8 {
+        cv.put_fit(c.col + used + 3, c.row, room, &main.name, cv.style(t.dim));
+    }
+    cv.segs_right(c.right(), c.row, &right_segs);
+    if c.rows < 2 {
+        return;
+    }
+
+    let extras = snap.gpus.len().saturating_sub(1).min(3);
+    let mut extra_rows = if c.rows >= 8 { extras as u16 } else { 0 };
+    extra_rows = extra_rows.min(c.rows.saturating_sub(5));
+    let vram_row = c.row + c.rows - 1 - extra_rows;
+    let graph_rows = vram_row - c.row - 1;
+    if graph_rows >= 2 {
+        let (x, y) = cv.px(c.col, c.row + 1);
+        let (w, h) = (f32::from(c.cols) * cv.cw, f32::from(graph_rows) * cv.ch - gap(cv));
+        cv.grid(x, y, w, h);
+        cv.graph(x, y, w, h, &norm(&main.usage, 100.0), accent, Grow::Up);
+    }
+    vram_line(cv, c, vram_row, "VRAM", main, t.gpu);
+    for (i, g) in snap.gpus.iter().skip(1).take(usize::from(extra_rows)).enumerate() {
+        compact_gpu(cv, c, vram_row + 1 + i as u16, g);
+    }
+}
+
+fn vram_line(cv: &mut Canvas, c: Rect, row: u16, label: &str, g: &Gpu, accent: Rgb) {
+    let t = cv.theme.clone();
+    let frac = if g.vram_total > 0 { g.vram_used as f32 / g.vram_total as f32 } else { 0.0 };
+    let text = format!("{} / {}", format::bytes(g.vram_used), format::bytes(g.vram_total));
+    let text_w = tgk::TextLayer::width_of(&text);
+    cv.put(c.col, row, label, cv.style(t.dim));
+    let lw = tgk::TextLayer::width_of(label) + 1;
+    if c.cols > lw + text_w + 6 {
+        cv.bar(c.col + lw, row, c.cols - lw - text_w - 1, 0.3, frac, t.level(frac * 100.0, accent), 0.0);
+        cv.put(c.right() - text_w, row, &text, cv.bold(t.fg));
+    } else {
+        cv.put_right(c.right(), row, c.cols.saturating_sub(lw), &text, cv.bold(t.fg));
+    }
+}
+
+fn compact_gpu(cv: &mut Canvas, c: Rect, row: u16, g: &Gpu) {
+    let t = cv.theme.clone();
+    let name_w = (c.cols / 3).min(22);
+    cv.put_fit(c.col, row, name_w, &g.name, cv.style(t.dim));
+    let pct = format::pad_left(&format::percent(g.usage.last()), 4);
+    let text = format!("{} / {}", format::bytes(g.vram_used), format::bytes(g.vram_total));
+    let right_w = 4 + 1 + tgk::TextLayer::width_of(&text);
+    let bar_col = c.col + name_w + 1;
+    if c.cols > name_w + right_w + 6 {
+        let bar_w = c.cols - name_w - right_w - 2;
+        cv.bar(bar_col, row, bar_w, 0.3, g.usage.last() / 100.0, t.level(g.usage.last(), t.gpu), 0.0);
+        cv.put(bar_col + bar_w + 1, row, &pct, cv.bold(t.fg));
+        cv.put_right(c.right(), row, 20, &text, cv.style(t.dim));
+    } else {
+        cv.put_right(c.right(), row, c.cols.saturating_sub(name_w + 1), &pct, cv.bold(t.fg));
+    }
+}
+
+pub fn network(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
+    let c = content(card);
+    cv.clip = c;
+    if c.rows == 0 {
+        return;
+    }
+    let t = cv.theme.clone();
+    let n = &snap.network;
+    let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
+    let down = format::rate(f64::from(n.down.last()));
+    let up = format::rate(f64::from(n.up.last()));
+    let right = [
+        ("\u{25bc} ", cv.style(t.down)),
+        (&*down, val),
+        ("   ", dim),
+        ("\u{25b2} ", cv.style(t.up)),
+        (&*up, val),
+    ];
+    let used = cv.segs(c.col, c.row, &[("Network", cv.bold(t.fg))]);
+    let right_w = Canvas::segs_width(&right);
+    if c.cols > used + right_w + 2 {
+        cv.segs_right(c.right(), c.row, &right);
+        let room = c.cols.saturating_sub(used + right_w + 4);
+        if room >= 4 {
+            cv.put_fit(c.col + used + 2, c.row, room, &n.interface, dim);
+        }
+    }
+    if c.rows < 3 {
+        return;
+    }
+    let foot = c.rows >= 4;
+    let graph_rows = c.rows - 1 - u16::from(foot);
+    let half_px = f32::from(graph_rows) * cv.ch / 2.0;
+    let window = (f32::from(c.cols) * cv.cw / (cv.cw / 2.0)) as usize + 1;
+    let peak = n
+        .down
+        .values()
+        .rev()
+        .take(window)
+        .chain(n.up.values().rev().take(window))
+        .fold(0.0_f32, f32::max);
+    let scale = format::nice_scale(f64::from(peak) * 1.1) as f32;
+    let (x, y) = cv.px(c.col, c.row + 1);
+    let w = f32::from(c.cols) * cv.cw;
+    let centre = y + half_px;
+    cv.hline(x, centre, w, cv.theme.track);
+    cv.graph(x, y + gap(cv) / 2.0, w, half_px - gap(cv) / 2.0, &norm(&n.down, scale), t.down, Grow::Up);
+    cv.graph(x, centre + cv.s, w, half_px - gap(cv) / 2.0, &norm(&n.up, scale), t.up, Grow::Down);
+    if foot {
+        let row = c.row + c.rows - 1;
+        let (d, u) = (format::bytes(n.total_down), format::bytes(n.total_up));
+        let left = [
+            ("Total ", dim),
+            ("\u{25bc} ", cv.style(t.down)),
+            (&*d, val),
+            ("  ", dim),
+            ("\u{25b2} ", cv.style(t.up)),
+            (&*u, val),
+        ];
+        let used = cv.segs(c.col, row, &left);
+        let label = format!("\u{b1}{}", format::rate_label(f64::from(scale)));
+        if c.cols > used + tgk::TextLayer::width_of(&label) + 2 {
+            cv.put_right(c.right(), row, c.cols, &label, dim);
+        }
+    }
+}
+
+pub fn disks(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
+    let c = content(card);
+    cv.clip = c;
+    if c.rows == 0 {
+        return;
+    }
+    let t = cv.theme.clone();
+    cv.put(c.col, c.row, "Disks", cv.bold(t.fg));
+    let list = &snap.disks;
+    let rows = c.rows - 1;
+    let two_row = usize::from(rows) >= list.len() * 2;
+    let per = if two_row { 2 } else { 1 };
+    let mut shown = (usize::from(rows) / per).min(list.len());
+    let hidden = list.len() - shown;
+    if hidden > 0 && shown > 1 {
+        shown -= 1;
+    }
+    for (i, d) in list.iter().take(shown).enumerate() {
+        let row = c.row + 1 + (i * per) as u16;
+        if two_row {
+            disk_two_rows(cv, c, row, d);
+        } else {
+            disk_one_row(cv, c, row, d);
+        }
+    }
+    let hidden = list.len() - shown;
+    if hidden > 0 {
+        let row = c.row + 1 + (shown * per) as u16;
+        cv.put(c.col, row, &format!("+{hidden} more"), cv.style(t.dim));
+    }
+}
+
+fn disk_pct(d: &Disk) -> f32 {
+    if d.total > 0 { d.used as f32 / d.total as f32 * 100.0 } else { 0.0 }
+}
+
+fn disk_two_rows(cv: &mut Canvas, c: Rect, row: u16, d: &Disk) {
+    let t = cv.theme.clone();
+    let pct = disk_pct(d);
+    let used = format::bytes(d.used);
+    let total = format::bytes(d.total);
+    let pct_txt = format::pad_left(&format::percent(pct), 4);
+    let right = [(&*used, cv.bold(t.fg)), (" / ", cv.style(t.dim)), (&*total, cv.style(t.dim)), (&*pct_txt, cv.bold(t.level(pct, t.disk)))];
+    let rw = Canvas::segs_width(&right);
+    cv.put_fit(c.col, row, c.cols.saturating_sub(rw + 2), &d.mount, cv.style(t.fg));
+    cv.segs_right(c.right(), row, &right);
+    let rates_w = 25u16;
+    let with_rates = c.cols >= rates_w + 24;
+    let bar_w = if with_rates { c.cols - rates_w - 2 } else { c.cols };
+    cv.bar(c.col, row + 1, bar_w, 0.3, pct / 100.0, t.level(pct, t.disk), 0.0);
+    if with_rates {
+        let (r, w) = (format::rate(d.read), format::rate(d.write));
+        let (dim, val) = (cv.style(t.dim), cv.style(t.fg));
+        cv.segs_right(c.right(), row + 1, &[("R ", dim), (&format::pad_left(&r, 9), val), ("  W ", dim), (&format::pad_left(&w, 9), val)]);
+    }
+}
+
+fn disk_one_row(cv: &mut Canvas, c: Rect, row: u16, d: &Disk) {
+    let t = cv.theme.clone();
+    let pct = disk_pct(d);
+    let name_w = (c.cols / 3).min(14);
+    cv.put_fit(c.col, row, name_w, &d.mount, cv.style(t.fg));
+    let pct_txt = format::pad_left(&format::percent(pct), 4);
+    cv.put(c.right().saturating_sub(4), row, &pct_txt, cv.bold(t.level(pct, t.disk)));
+    let bar_col = c.col + name_w + 1;
+    let bar_end = c.right().saturating_sub(5);
+    if bar_end > bar_col + 3 {
+        cv.bar(bar_col, row, bar_end - bar_col, 0.3, pct / 100.0, t.level(pct, t.disk), 0.0);
+    }
+}
+
+struct Column {
+    key: SortKey,
+    label: &'static str,
+    col: u16,
+    width: u16,
+    right: bool,
+}
+
+/// Sort keys whose columns show at this text width, in on-screen order.
+pub fn sortable(width: u16) -> Vec<SortKey> {
+    columns(width).iter().map(|c| c.key).filter(|k| *k != SortKey::Command).collect()
+}
+
+fn columns(width: u16) -> Vec<Column> {
+    let spacing = 2;
+    let show_bar = width >= 58;
+    let show_user = width >= 70;
+    let show_command = width >= 100;
+    let mut fixed: Vec<(SortKey, &'static str, u16, bool)> = vec![(SortKey::Pid, "PID", 7, true)];
+    let mut flex = 1u16;
+    if show_command {
+        flex = 2;
+    }
+    fixed.push((SortKey::Name, "NAME", 0, false));
+    if show_command {
+        fixed.push((SortKey::Command, "COMMAND", 0, false));
+    }
+    if show_user {
+        fixed.push((SortKey::User, "USER", 10, false));
+    }
+    fixed.push((SortKey::Cpu, "CPU%", if show_bar { 5 + 1 + 8 } else { 5 }, true));
+    fixed.push((SortKey::Mem, "MEM", 5, true));
+    let spent: u16 = fixed.iter().map(|f| f.2).sum::<u16>() + spacing * (fixed.len() as u16 - 1);
+    let free = width.saturating_sub(spent);
+    let name_w = if flex == 2 { (free / 3).clamp(12, 26).min(free) } else { free };
+    let cmd_w = free.saturating_sub(name_w);
+    let mut col = 0;
+    let mut out: Vec<Column> = Vec::new();
+    for (key, label, w, right) in fixed {
+        let w = match key {
+            SortKey::Name => name_w,
+            SortKey::Command => cmd_w,
+            _ => w,
+        };
+        if w == 0 || col + w > width {
+            break;
+        }
+        out.push(Column { key, label, col, width: w, right });
+        col += w + spacing;
+    }
+    out
+}
+
+pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usize {
+    let c = content(card);
+    cv.clip = c;
+    if c.rows == 0 || c.cols < 8 {
+        return 0;
+    }
+    let t = cv.theme.clone();
+    let view = state.view(snap);
+    let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
+
+    let count = if view.len() == snap.processes.len() {
+        view.len().to_string()
+    } else {
+        format!("{} of {}", view.len(), snap.processes.len())
+    };
+    let used = cv.segs(c.col, c.row, &[("Processes  ", val), (&count, dim)]);
+    let filtering = state.mode == Mode::Filter;
+    if filtering || !state.filter.is_empty() {
+        let cursor = if filtering { "\u{258f}" } else { "" };
+        let shown = format!("{}{cursor}", state.filter);
+        let room = c.cols.saturating_sub(used + 4);
+        let w = tgk::TextLayer::width_of(&shown).min(room);
+        if w > 0 {
+            let col = c.right() - (w + 2);
+            cv.put(col, c.row, "/ ", cv.style(t.dim));
+            cv.put(col + 2, c.row, &tgk_tail(&shown, w), cv.bold(t.fg));
+        }
+    }
+    if c.rows < 2 {
+        return 0;
+    }
+
+    let fit = match &state.pane {
+        Some(_) => detail::fit(c),
+        None => detail::Fit { form: detail::Form::TooSmall, rows: 0 },
+    };
+    if let Some(pane) = &state.pane {
+        detail::draw(cv, card, c, fit, pane, snap);
+    }
+    let cols = columns(c.cols);
+    let head = c.row + 1 + fit.rows;
+    for col in &cols {
+        let arrow = if state.sort == col.key { if state.desc { "\u{25be}" } else { "\u{25b4}" } } else { "" };
+        let label = format!("{}{arrow}", col.label);
+        let style = if state.sort == col.key { cv.bold(t.fg) } else { dim };
+        let label = tgk::TextLayer::truncate(&label, col.width);
+        let w = tgk::TextLayer::width_of(&label);
+        let at = if col.right { c.col + col.col + col.width.saturating_sub(w) } else { c.col + col.col };
+        let (x, _) = (at, 0);
+        cv.put(x, head, &label, style);
+        let hit_w = if col.key == SortKey::Cpu { col.width } else { col.width.max(w) };
+        if col.key != SortKey::Command {
+            cv.hits.push((Rect::new(c.col + col.col, head, hit_w, 1), Hit::Header(col.key)));
+        }
+    }
+
+    let page = usize::from(c.rows.saturating_sub(2 + fit.rows));
+    if page == 0 {
+        return 0;
+    }
+    let scroll = state.scroll_for(view.len(), page);
+    let selected = state.selected_index(&view);
+    for (i, p) in view.iter().enumerate().skip(scroll).take(page) {
+        let row = head + 1 + (i - scroll) as u16;
+        if state.selected.is_some() && i == selected {
+            cv.row_highlight(Rect::new(card.col, row, card.cols, 1).inset(0, 0), t.card_hi);
+        }
+        cv.hits.push((Rect::new(card.col, row, card.cols, 1), Hit::Row(p.pid)));
+        for col in &cols {
+            let x = c.col + col.col;
+            match col.key {
+                SortKey::Pid => cv.put(x + col.width.saturating_sub(digits(p.pid)), row, &p.pid.to_string(), dim),
+                SortKey::Name => cv.put_fit(x, row, col.width, &p.name, cv.style(t.fg)),
+                SortKey::Command => cv.put_fit(x, row, col.width, &p.command, dim),
+                SortKey::User => cv.put_fit(x, row, col.width, &p.user, dim),
+                SortKey::Cpu => {
+                    let txt = format::pad_left(&format!("{:.1}", p.cpu.clamp(0.0, 100.0)), 5);
+                    cv.put(x, row, &txt, if p.cpu >= 0.05 { cv.style(t.fg) } else { dim });
+                    if col.width >= 14 {
+                        cv.bar(x + 6, row, 8, 0.26, p.cpu / 100.0, t.level(p.cpu, t.cpu), 0.0);
+                    }
+                }
+                SortKey::Mem => {
+                    cv.put(x, row, &format::pad_left(&format::bytes_short(p.memory), 5), cv.style(t.fg));
+                }
+            }
+        }
+    }
+    if view.len() > page {
+        scrollbar(cv, card, head + 1, page, scroll, view.len());
+    }
+    page
+}
+
+fn digits(n: u32) -> u16 {
+    n.checked_ilog10().map_or(1, |d| d as u16 + 1)
+}
+
+/// The end of the text, so the cursor stays visible while typing.
+fn tgk_tail(text: &str, cols: u16) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut w = 0;
+    for ch in text.chars().rev() {
+        let mut buf = [0u8; 4];
+        let cw = tgk::TextLayer::width_of(ch.encode_utf8(&mut buf));
+        if w + cw > cols {
+            break;
+        }
+        w += cw;
+        out.push(ch);
+    }
+    out.iter().rev().collect()
+}
+
+fn scrollbar(cv: &mut Canvas, card: Rect, first_row: u16, page: usize, scroll: usize, len: usize) {
+    let (x, y) = cv.px(card.right(), first_row);
+    let h = page as f32 * cv.ch;
+    let w = 2.5 * cv.s;
+    let x = x - 6.0 * cv.s - w;
+    let thumb = (h * page as f32 / len as f32).max(14.0 * cv.s).min(h);
+    let travel = h - thumb;
+    let off = travel * scroll as f32 / (len - page).max(1) as f32;
+    let (track, fill) = (cv.theme.track, cv.theme.dim);
+    cv.fill_rrect(x, y, w, h, w / 2.0, track, 1.0);
+    cv.fill_rrect(x, y + off, w, thumb, w / 2.0, fill, 1.0);
+}
+
+pub fn help(cv: &mut Canvas, screen: Rect) {
+    let rows: &[(&str, &str)] = &[
+        ("j k \u{2191} \u{2193}", "move selection"),
+        ("PgUp PgDn", "move a page"),
+        ("Home End", "first or last"),
+        ("wheel", "scroll"),
+        ("click", "select row or sort column"),
+        ("\u{2190} \u{2192}", "sort by previous or next column"),
+        ("c m p n", "sort by cpu, memory, pid, name"),
+        ("Enter", "open or close process details"),
+        ("/", "filter (Enter keeps, Esc clears)"),
+        ("x", "send TERM to selection"),
+        ("X", "send KILL to selection"),
+        ("space", "pause sampling"),
+        ("+ -", "longer or shorter interval"),
+        ("?", "this help"),
+        ("Esc", "close details, then quit"),
+        ("q", "quit"),
+    ];
+    let w = 56.min(screen.cols);
+    let h = (rows.len() as u16 + 4).min(screen.rows);
+    let r = Rect::new(screen.col + (screen.cols - w) / 2, screen.row + (screen.rows - h) / 2, w, h);
+    let t = cv.theme.clone();
+    let inner = overlay(cv, r);
+    cv.clip = inner;
+    cv.put(inner.col, inner.row, "Keys", cv.bold(t.fg));
+    for (i, (k, d)) in rows.iter().enumerate() {
+        let row = inner.row + 2 + i as u16;
+        cv.put(inner.col, row, k, cv.bold(t.fg));
+        cv.put_fit(inner.col + 12, row, inner.cols.saturating_sub(12), d, cv.style(t.dim));
+    }
+}
+
+pub fn confirm(cv: &mut Canvas, screen: Rect, pid: u32, name: &str, force: bool) {
+    let t = cv.theme.clone();
+    let signal = if force { "KILL" } else { "TERM" };
+    let name = format::clean(name);
+    let line = format!("Send {signal} to {name} (pid {pid})?");
+    let want = tgk::TextLayer::width_of(&line) + 6;
+    let w = want.max(36).min(screen.cols);
+    let h = 5.min(screen.rows);
+    let r = Rect::new(screen.col + (screen.cols - w) / 2, screen.row + (screen.rows - h) / 2, w, h);
+    let inner = overlay(cv, r);
+    cv.clip = inner;
+    let accent = if force { t.crit } else { t.fg };
+    cv.put_fit(inner.col, inner.row, inner.cols, &line, cv.bold(accent));
+    cv.segs(
+        inner.col,
+        inner.row + 2,
+        &[("y", cv.bold(t.fg)), (" confirm    ", cv.style(t.dim)), ("any other key", cv.bold(t.fg)), (" cancel", cv.style(t.dim))],
+    );
+}
+
+/// Draws a lifted card over `r`, removing text and hit areas below it. Returns the text area.
+fn overlay(cv: &mut Canvas, r: Rect) -> Rect {
+    cv.knock_out(r);
+    let (x, y) = cv.px(r.col, r.row);
+    let (w, h) = (f32::from(r.cols) * cv.cw, f32::from(r.rows) * cv.ch);
+    let (edge, fill) = (cv.theme.dim.mix(cv.theme.card, 0.6), cv.theme.card_hi.mix(cv.theme.bg, 0.15));
+    let inset = 3.0 * cv.s;
+    cv.fill_rrect(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, 8.0 * cv.s, edge, 1.0);
+    let line = cv.s.max(1.0);
+    cv.fill_rrect(x + inset + line, y + inset + line, w - (inset + line) * 2.0, h - (inset + line) * 2.0, 7.0 * cv.s, fill, 1.0);
+    r.inset(2.min(r.cols / 2), u16::from(r.rows >= 4))
+}

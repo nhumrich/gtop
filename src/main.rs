@@ -1,0 +1,381 @@
+mod collect;
+mod sample;
+mod ui;
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use ui::state::{Action, Hit, Input, State};
+use ui::theme::{Rgb, Theme};
+
+/// Rates and per-core load need two samples, so the second one comes early.
+const WARM_UP: Duration = Duration::from_millis(250);
+
+const HELP: &str = "gtop - a clean system monitor for terminals with Kitty graphics
+
+Usage: gtop [options]
+
+Options:
+  --interval <ms>        sample interval, 250 to 5000 (default 1000)
+  --demo                 use fake data
+  --snapshot <file.svg>  write one frame as SVG and exit
+  --size <COLSxROWS>     size for --snapshot (default 160x45)
+  --details              open the detail pane of the first row in --snapshot
+  --help                 show this help
+  --version              show the version
+
+Press ? in the app for the keys.";
+
+struct Args {
+    interval: u32,
+    demo: bool,
+    snapshot: Option<String>,
+    size: (u16, u16),
+    details: bool,
+}
+
+enum Parsed {
+    Run(Args),
+    Exit(String),
+}
+
+fn parse_args(args: &[String]) -> Result<Parsed, String> {
+    let mut out = Args { interval: 1000, demo: false, snapshot: None, size: (160, 45), details: false };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Parsed::Exit(HELP.to_owned())),
+            "--version" | "-V" => return Ok(Parsed::Exit(format!("gtop {}", env!("CARGO_PKG_VERSION")))),
+            "--demo" => out.demo = true,
+            "--details" => out.details = true,
+            "--interval" => {
+                let v = value("--interval")?;
+                let ms: u32 = v.parse().map_err(|_| format!("bad interval: {v}"))?;
+                out.interval = ms.clamp(250, 5000);
+            }
+            "--snapshot" => out.snapshot = Some(value("--snapshot")?),
+            "--size" => {
+                let v = value("--size")?;
+                let (c, r) = v.split_once('x').ok_or_else(|| format!("bad size: {v}"))?;
+                out.size = (
+                    c.parse().map_err(|_| format!("bad size: {v}"))?,
+                    r.parse().map_err(|_| format!("bad size: {v}"))?,
+                );
+            }
+            other => return Err(format!("unknown option: {other}")),
+        }
+    }
+    Ok(Parsed::Run(out))
+}
+
+/// Fake or live data behind one interface.
+#[allow(clippy::large_enum_variant)]
+enum Source {
+    Demo(ui::demo::Demo),
+    Live(Box<collect::Collector>),
+}
+
+impl Source {
+    fn sample(&mut self) -> &sample::Snapshot {
+        match self {
+            Self::Demo(d) => d.sample(),
+            Self::Live(c) => c.sample(),
+        }
+    }
+
+    fn details(&mut self, pid: u32, start: Option<u64>) -> Option<sample::Details> {
+        match self {
+            Self::Demo(d) => d.details(pid).filter(|d| start.is_none_or(|s| s == d.start)),
+            Self::Live(c) => c.details(pid, start),
+        }
+    }
+
+    fn kill(&self, pid: u32, name: &str, force: bool) -> Result<(), String> {
+        match self {
+            Self::Demo(_) => Ok(()),
+            Self::Live(_) => collect::kill(pid, name, force),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = match parse_args(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("gtop: {e}\nTry --help.");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match parsed {
+        Parsed::Exit(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Parsed::Run(args) => match &args.snapshot {
+            Some(path) => write_snapshot(&args, path),
+            None => run(&args),
+        },
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("gtop: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn source(args: &Args) -> Source {
+    if args.demo {
+        Source::Demo(ui::demo::Demo::new())
+    } else {
+        Source::Live(Box::default())
+    }
+}
+
+fn write_snapshot(args: &Args, path: &str) -> Result<(), String> {
+    let mut src = source(args);
+    src.sample();
+    std::thread::sleep(WARM_UP);
+    let snap = src.sample().clone();
+    let mut state = State::new(args.interval);
+    if args.details {
+        state.update(Input::Enter, &snap);
+        service(&mut src, &mut state);
+    }
+    let fit = ui::table_fit(args.size.0, args.size.1, &snap, state.pane.is_some());
+    state.set_page(fit.page);
+    state.set_columns(fit.sorts);
+    let theme = Theme::new(None, None);
+    let scene = ui::render(&snap, &state, args.size, (20, 40), &theme);
+    let svg = ui::svg::to_svg(&scene, &theme)?;
+    std::fs::write(path, svg).map_err(|e| format!("cannot write {path}: {e}"))
+}
+
+/// Reads `/proc` details at once when the state asks for them.
+fn service(src: &mut Source, state: &mut State) {
+    if let Some((pid, start)) = state.take_refresh() {
+        let details = src.details(pid, start);
+        state.set_details(pid, details);
+    }
+}
+
+fn rgb(c: tgk::Rgba8) -> Rgb {
+    Rgb(c.r, c.g, c.b)
+}
+
+fn to_tgk(c: Rgb) -> tgk::Rgba8 {
+    tgk::Rgba8::opaque(c.0, c.1, c.2)
+}
+
+fn input_from_key(key: &tgk::term::KeyEvent) -> Option<Input> {
+    if key.kind == tgk::term::KeyKind::Release {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(tgk::term::Modifiers::CTRL);
+    let typed = || {
+        let from_text = key.text.as_deref().and_then(|t| {
+            let mut chars = t.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        });
+        from_text.or(key.shifted.filter(|_| key.modifiers.contains(tgk::term::Modifiers::SHIFT))).or(key.base)
+    };
+    match &key.key {
+        tgk::term::Key::Char(c) if ctrl => Some(Input::Ctrl(c.to_ascii_lowercase())),
+        tgk::term::Key::Char(c) => {
+            let ch = typed().unwrap_or(*c);
+            Some(Input::Char(if ch == '=' { '+' } else { ch }))
+        }
+        tgk::term::Key::Escape => Some(Input::Esc),
+        tgk::term::Key::Enter => Some(Input::Enter),
+        tgk::term::Key::Backspace => Some(Input::Backspace),
+        tgk::term::Key::Up => Some(Input::Up),
+        tgk::term::Key::Down => Some(Input::Down),
+        tgk::term::Key::Left => Some(Input::Left),
+        tgk::term::Key::Right => Some(Input::Right),
+        tgk::term::Key::PageUp => Some(Input::PageUp),
+        tgk::term::Key::PageDown => Some(Input::PageDown),
+        tgk::term::Key::Home => Some(Input::Home),
+        tgk::term::Key::End => Some(Input::End),
+        tgk::term::Key::Keypad(tgk::term::KeypadKey::Add) => Some(Input::Char('+')),
+        tgk::term::Key::Keypad(tgk::term::KeypadKey::Subtract) => Some(Input::Char('-')),
+        _ => None,
+    }
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    // Ctrl+C must reach the app, so it stops being copy-or-quit.
+    let shortcuts = tgk::Shortcuts { copy: None, ..tgk::Shortcuts::default() };
+    let options = tgk::Options::default()
+        .dynamic_resolution(tgk::DynamicResolution::Off)
+        .shortcuts(shortcuts);
+    let mut app = tgk::App::open(options).map_err(|e| e.to_string())?;
+    let result = event_loop(&mut app, args);
+    let closed = app.close().map_err(|e| e.to_string());
+    result.and(closed)
+}
+
+fn event_loop(app: &mut tgk::App, args: &Args) -> Result<(), String> {
+    let err = |e: tgk::AppError| e.to_string();
+    let surface = app
+        .add_surface(
+            tgk::DisplayMode::Fullscreen { chrome_rows: 0 },
+            tgk::SurfaceOptions::default().interactive(true),
+            None,
+        )
+        .map_err(err)?;
+    let mut src = source(args);
+    let mut snap = src.sample().clone();
+    let mut state = State::new(args.interval);
+    let mut next_sample = Instant::now() + WARM_UP;
+    let mut scene: Option<ui::Scene> = None;
+    app.request_redraw(surface).map_err(err)?;
+
+    loop {
+        let step = app.next(Some(next_sample.min(state.notice.as_ref().map_or(next_sample, |n| n.until)))).map_err(err)?;
+        let now = Instant::now();
+        let mut dirty = false;
+        let mut action = Action::None;
+        let (cols, rows, cell) = geometry(app, surface);
+        match step {
+            tgk::Step::Exit(_) => return Ok(()),
+            tgk::Step::Timeout => {}
+            tgk::Step::Event(event) => match event {
+                tgk::Event::Redraw(_) | tgk::Event::Resized(_) => dirty = true,
+                tgk::Event::Input(_, tgk::InputEvent::Key(key)) => {
+                    if let Some(input) = input_from_key(&key) {
+                        action = state.update(input, &snap);
+                        service(&mut src, &mut state);
+                        dirty = true;
+                    }
+                }
+                tgk::Event::Input(_, tgk::InputEvent::Wheel(w)) if w.delta_y != 0 => {
+                    let lines = (w.delta_y / cell.1.max(1) as i32).clamp(-5, 5);
+                    let lines = if lines == 0 { w.delta_y.signum() } else { lines };
+                    action = state.update(Input::Wheel(lines), &snap);
+                    service(&mut src, &mut state);
+                    dirty = true;
+                }
+                tgk::Event::Input(_, tgk::InputEvent::Pointer(p)) => {
+                    if let tgk::PointerKind::Press(tgk::term::MouseButton::Left) = p.kind {
+                        let hit = scene.as_ref().and_then(|s| {
+                            let col = (p.position.x / cell.0.max(1)) as u16;
+                            let row = (p.position.y / cell.1.max(1)) as u16;
+                            s.hit_at(col, row)
+                        });
+                        if let Some(hit) = hit {
+                            action = state.update(Input::Click(hit), &snap);
+                            service(&mut src, &mut state);
+                            dirty = true;
+                        }
+                    } else if matches!(p.kind, tgk::PointerKind::Move) {
+                        let over = scene.as_ref().and_then(|s| {
+                            s.hit_at((p.position.x / cell.0.max(1)) as u16, (p.position.y / cell.1.max(1)) as u16)
+                        });
+                        let shape = if matches!(over, Some(Hit::Header(_)) | Some(Hit::Row(_))) {
+                            tgk::PointerShape::Pointer
+                        } else {
+                            tgk::PointerShape::Default
+                        };
+                        let _ = app.set_pointer_shape(surface, shape);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+
+        match action {
+            Action::None => {}
+            Action::Quit => return Ok(()),
+            Action::Kill { pid, name, force } => {
+                let signal = if force { "KILL" } else { "TERM" };
+                let (text, ok) = match src.kill(pid, &name, force) {
+                    Ok(()) => (format!("sent {signal} to {} ({pid})", ui::format::clean(&name)), true),
+                    Err(e) => (e, false),
+                };
+                state.set_notice(text, ok, now + Duration::from_secs(4));
+                dirty = true;
+            }
+        }
+
+        if now >= next_sample {
+            if !state.paused {
+                snap = src.sample().clone();
+                state.update(Input::Tick, &snap);
+                service(&mut src, &mut state);
+                dirty = true;
+            }
+            next_sample = now + Duration::from_millis(u64::from(state.interval_ms));
+        }
+        if state.expire(now) {
+            dirty = true;
+        }
+        if dirty {
+            let fit = ui::table_fit(cols, rows, &snap, state.pane.is_some());
+            state.set_page(fit.page);
+            state.set_columns(fit.sorts);
+            state.refit(&snap);
+            let caps = app.capabilities();
+            let theme = Theme::new(caps.background.map(rgb), caps.foreground.map(rgb));
+            let built = ui::render(&snap, &state, (cols, rows), cell, &theme);
+            present(app, surface, &built).map_err(err)?;
+            scene = Some(built);
+        }
+    }
+}
+
+fn geometry(app: &tgk::App, surface: tgk::SurfaceId) -> (u16, u16, (u32, u32)) {
+    let (cols, rows) = app.surface_cells(surface).map_or((0, 0), |c| (c.cols, c.rows));
+    let cell = app.cell_size().map_or((10, 20), |c| (c.width_px, c.height_px));
+    (cols, rows, cell)
+}
+
+fn present(app: &mut tgk::App, surface: tgk::SurfaceId, scene: &ui::Scene) -> Result<(), tgk::AppError> {
+    let size = tgk::PixelSize::new(scene.pixmap.width(), scene.pixmap.height());
+    if size.width == 0 || size.height == 0 {
+        return Ok(());
+    }
+    let mut buffer = tgk::FrameBuffer::new(size, tgk::PixelFormat::Rgba8, tgk::AlphaMode::Premultiplied);
+    buffer.pixels_mut().copy_from_slice(scene.pixmap.data());
+    buffer.damage_mut().set_rect(tgk::PixelRect::from_size(size));
+
+    let layer = app.text();
+    layer.clear();
+    for run in &scene.text {
+        let mut style = tgk::TextStyle::new().fg(to_tgk(run.style.fg));
+        if run.style.bold {
+            style = style.with(tgk::TextAttributes::BOLD);
+        }
+        layer.print(run.col, run.row, &run.text, style);
+    }
+    app.present(surface, tgk::FrameHandle::owned(buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_flags() {
+        let Ok(Parsed::Run(a)) = parse_args(&args(&["--demo", "--interval", "100", "--size", "80x24"])) else {
+            panic!("should parse");
+        };
+        assert!(a.demo);
+        assert_eq!(a.interval, 250);
+        assert_eq!(a.size, (80, 24));
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse_args(&args(&["--nope"])).is_err());
+        assert!(parse_args(&args(&["--interval"])).is_err());
+        assert!(parse_args(&args(&["--size", "80"])).is_err());
+    }
+}

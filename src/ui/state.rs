@@ -1,0 +1,909 @@
+//! Input state: sort, filter, selection, scroll and modal prompts. Pure, so it needs no terminal.
+
+use std::time::Instant;
+
+use crate::sample::{Details, Process, Series, Snapshot};
+
+pub const INTERVALS_MS: [u32; 7] = [250, 500, 1000, 1500, 2000, 3000, 5000];
+const FILTER_MAX: usize = 64;
+const WHEEL_LINES: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Pid,
+    Name,
+    Command,
+    User,
+    Cpu,
+    Mem,
+}
+
+impl SortKey {
+    /// Numbers read best largest first, text smallest first.
+    fn default_desc(self) -> bool {
+        matches!(self, Self::Cpu | Self::Mem)
+    }
+}
+
+/// Sort keys in on-screen column order. COMMAND is not sortable.
+pub const SORT_ORDER: [SortKey; 5] = [SortKey::Pid, SortKey::Name, SortKey::User, SortKey::Cpu, SortKey::Mem];
+
+/// The open detail pane. It belongs to one pid, not to the selection.
+#[derive(Debug, Clone, Default)]
+pub struct Pane {
+    pub pid: u32,
+    pub data: Option<Details>,
+    pub exited: bool,
+    /// CPU share since the pane opened.
+    pub cpu: Series,
+}
+
+/// What a mouse position hits, as found by the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Header(SortKey),
+    Row(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    Char(char),
+    Ctrl(char),
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Enter,
+    Esc,
+    Backspace,
+    /// Positive scrolls down.
+    Wheel(i32),
+    Click(Hit),
+    /// A new sample arrived: reconcile selection and scroll.
+    Tick,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Quit,
+    Kill { pid: u32, name: String, force: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Filter,
+    /// Holds the pid and name from the moment the prompt opened.
+    Confirm { pid: u32, name: String, force: bool },
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub text: String,
+    pub ok: bool,
+    pub until: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct State {
+    pub sort: SortKey,
+    pub desc: bool,
+    pub filter: String,
+    pub mode: Mode,
+    pub selected: Option<u32>,
+    pub scroll: usize,
+    pub paused: bool,
+    pub interval_ms: u32,
+    pub notice: Option<Notice>,
+    /// Table rows on screen at the last render.
+    pub page: usize,
+    /// Sort keys whose columns show at the current width, in on-screen order.
+    pub columns: Vec<SortKey>,
+    pub pane: Option<Pane>,
+    refresh: bool,
+    /// Last known row of the selection, used when its process disappears.
+    anchor: usize,
+}
+
+impl State {
+    pub fn new(interval_ms: u32) -> Self {
+        Self {
+            sort: SortKey::Mem,
+            desc: true,
+            filter: String::new(),
+            mode: Mode::Normal,
+            selected: None,
+            scroll: 0,
+            paused: false,
+            interval_ms: nearest_interval(interval_ms),
+            notice: None,
+            page: 10,
+            columns: SORT_ORDER.to_vec(),
+            pane: None,
+            refresh: false,
+            anchor: 0,
+        }
+    }
+
+    /// Filtered and sorted processes.
+    pub fn view<'a>(&self, snap: &'a Snapshot) -> Vec<&'a Process> {
+        let needle = self.filter.to_lowercase();
+        let mut rows: Vec<&Process> = snap
+            .processes
+            .iter()
+            .filter(|p| needle.is_empty() || matches_filter(p, &needle))
+            .collect();
+        rows.sort_by(|a, b| {
+            let ord = match self.sort {
+                SortKey::Pid => a.pid.cmp(&b.pid),
+                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
+                SortKey::User => a.user.cmp(&b.user),
+                SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
+                SortKey::Mem => a.memory.cmp(&b.memory),
+            };
+            let ord = if self.desc { ord.reverse() } else { ord };
+            ord.then(a.pid.cmp(&b.pid))
+        });
+        rows
+    }
+
+    /// Index of the selection in `view`, falling back to the last known row.
+    pub fn selected_index(&self, view: &[&Process]) -> usize {
+        self.selected
+            .and_then(|pid| view.iter().position(|p| p.pid == pid))
+            .unwrap_or(self.anchor)
+            .min(view.len().saturating_sub(1))
+    }
+
+    /// First visible row, clamped so the page stays full.
+    pub fn scroll_for(&self, len: usize, rows: usize) -> usize {
+        self.scroll.min(len.saturating_sub(rows))
+    }
+
+    pub fn set_page(&mut self, rows: usize) {
+        self.page = rows.max(1);
+    }
+
+    /// Call after the page size changed, so the selection stays on screen.
+    pub fn refit(&mut self, snap: &Snapshot) {
+        if self.selected.is_some() {
+            self.ensure_visible(snap);
+        }
+        self.reconcile(snap);
+    }
+
+    pub fn set_columns(&mut self, columns: Vec<SortKey>) {
+        self.columns = columns;
+    }
+
+    /// The pid and start time to read details for, once per request.
+    pub fn take_refresh(&mut self) -> Option<(u32, Option<u64>)> {
+        if !std::mem::take(&mut self.refresh) {
+            return None;
+        }
+        self.pane.as_ref().filter(|p| !p.exited).map(|p| (p.pid, p.data.as_ref().map(|d| d.start)))
+    }
+
+    /// `None` means the process is gone, so the pane keeps its last values.
+    pub fn set_details(&mut self, pid: u32, details: Option<Details>) {
+        let Some(pane) = self.pane.as_mut().filter(|p| p.pid == pid) else { return };
+        match details {
+            Some(d) => pane.data = Some(d),
+            None => pane.exited = true,
+        }
+    }
+
+    pub fn set_notice(&mut self, text: String, ok: bool, until: Instant) {
+        self.notice = Some(Notice { text, ok, until });
+    }
+
+    /// Returns true when a notice vanished.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.notice.as_ref().is_some_and(|n| n.until <= now) {
+            self.notice = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn update(&mut self, input: Input, snap: &Snapshot) -> Action {
+        let tick = input == Input::Tick;
+        let action = match self.mode.clone() {
+            Mode::Normal => self.normal(input, snap),
+            Mode::Filter => self.filtering(input, snap),
+            Mode::Confirm { pid, name, force } => self.confirm(input, pid, name, force),
+            Mode::Help => match input {
+                Input::Ctrl('c') => Action::Quit,
+                Input::Tick | Input::Wheel(_) | Input::Click(_) => Action::None,
+                _ => {
+                    self.mode = Mode::Normal;
+                    Action::None
+                }
+            },
+        };
+        self.reconcile(snap);
+        if tick {
+            self.track_pane(snap);
+        }
+        action
+    }
+
+    fn track_pane(&mut self, snap: &Snapshot) {
+        let Some(pane) = self.pane.as_mut().filter(|p| !p.exited) else { return };
+        match snap.processes.iter().find(|p| p.pid == pane.pid) {
+            Some(p) => {
+                pane.cpu.push(p.cpu);
+                self.refresh = true;
+            }
+            None => pane.exited = true,
+        }
+    }
+
+    fn toggle_pane(&mut self, snap: &Snapshot) {
+        let view = self.view(snap);
+        if view.is_empty() {
+            return;
+        }
+        let at = if self.selected.is_some() {
+            self.selected_index(&view)
+        } else {
+            self.scroll_for(view.len(), self.page)
+        };
+        let target = view[at];
+        self.selected = Some(target.pid);
+        self.anchor = at;
+        if self.pane.as_ref().is_some_and(|p| p.pid == target.pid) {
+            self.pane = None;
+            return;
+        }
+        let mut cpu = Series::default();
+        cpu.push(target.cpu);
+        self.pane = Some(Pane { pid: target.pid, data: None, exited: false, cpu });
+        self.refresh = true;
+    }
+
+    /// Moves the sort to the next or previous visible column, wrapping round.
+    fn cycle_sort(&mut self, dir: isize) {
+        let n = SORT_ORDER.len() as isize;
+        let at = SORT_ORDER.iter().position(|k| *k == self.sort).unwrap_or(0) as isize;
+        for step in 1..=n {
+            let key = SORT_ORDER[(at + dir * step).rem_euclid(n) as usize];
+            if self.columns.contains(&key) {
+                self.sort_by_key(key);
+                return;
+            }
+        }
+    }
+
+    fn normal(&mut self, input: Input, snap: &Snapshot) -> Action {
+        match input {
+            Input::Esc if self.pane.is_some() => self.pane = None,
+            Input::Ctrl('c') | Input::Esc | Input::Char('q') => return Action::Quit,
+            Input::Enter => self.toggle_pane(snap),
+            Input::Left => self.cycle_sort(-1),
+            Input::Right => self.cycle_sort(1),
+            Input::Char('j') | Input::Down => self.move_by(snap, 1),
+            Input::Char('k') | Input::Up => self.move_by(snap, -1),
+            Input::PageDown => self.move_by(snap, self.page as isize),
+            Input::PageUp => self.move_by(snap, -(self.page as isize)),
+            Input::Home => self.move_by(snap, isize::MIN / 2),
+            Input::End => self.move_by(snap, isize::MAX / 2),
+            Input::Wheel(lines) => {
+                let len = self.view(snap).len();
+                let max = len.saturating_sub(self.page);
+                let step = lines.saturating_mul(WHEEL_LINES);
+                self.scroll = self.scroll.min(max).saturating_add_signed(step as isize).min(max);
+            }
+            Input::Click(Hit::Row(pid)) => {
+                self.selected = Some(pid);
+                self.anchor = self.selected_index(&self.view(snap));
+                self.ensure_visible(snap);
+            }
+            Input::Click(Hit::Header(key)) => self.sort_by(key),
+            Input::Char('c') => self.sort_by_key(SortKey::Cpu),
+            Input::Char('m') => self.sort_by_key(SortKey::Mem),
+            Input::Char('p') => self.sort_by_key(SortKey::Pid),
+            Input::Char('n') => self.sort_by_key(SortKey::Name),
+            Input::Char('/') => self.mode = Mode::Filter,
+            Input::Char('x') => self.ask_kill(snap, false),
+            Input::Char('X') => self.ask_kill(snap, true),
+            Input::Char(' ') => self.paused = !self.paused,
+            Input::Char('+' | '=') => self.step_interval(1),
+            Input::Char('-' | '_') => self.step_interval(-1),
+            Input::Char('?') => self.mode = Mode::Help,
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn filtering(&mut self, input: Input, snap: &Snapshot) -> Action {
+        match input {
+            Input::Ctrl('c') => return Action::Quit,
+            Input::Esc => {
+                self.filter.clear();
+                self.mode = Mode::Normal;
+            }
+            Input::Enter => self.mode = Mode::Normal,
+            Input::Backspace => {
+                self.filter.pop();
+            }
+            Input::Char(c) if !c.is_control() && self.filter.chars().count() < FILTER_MAX => {
+                self.filter.push(c);
+            }
+            Input::Down => self.move_by(snap, 1),
+            Input::Up => self.move_by(snap, -1),
+            Input::PageDown => self.move_by(snap, self.page as isize),
+            Input::PageUp => self.move_by(snap, -(self.page as isize)),
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn confirm(&mut self, input: Input, pid: u32, name: String, force: bool) -> Action {
+        match input {
+            Input::Ctrl('c') => Action::Quit,
+            Input::Char('y' | 'Y') | Input::Enter => {
+                self.mode = Mode::Normal;
+                Action::Kill { pid, name, force }
+            }
+            Input::Tick | Input::Wheel(_) | Input::Click(_) => Action::None,
+            _ => {
+                self.mode = Mode::Normal;
+                Action::None
+            }
+        }
+    }
+
+    fn ask_kill(&mut self, snap: &Snapshot, force: bool) {
+        let view = self.view(snap);
+        if let Some(p) = view.get(self.selected_index(&view)) {
+            self.mode = Mode::Confirm { pid: p.pid, name: p.name.clone(), force };
+        }
+    }
+
+    fn sort_by_key(&mut self, key: SortKey) {
+        self.sort = key;
+        self.desc = key.default_desc();
+        self.scroll = 0;
+    }
+
+    fn sort_by(&mut self, key: SortKey) {
+        if self.sort == key {
+            self.desc = !self.desc;
+        } else {
+            self.sort = key;
+            self.desc = key.default_desc();
+        }
+        self.scroll = 0;
+    }
+
+    fn step_interval(&mut self, dir: isize) {
+        let at = INTERVALS_MS.iter().position(|&m| m == self.interval_ms).unwrap_or(2);
+        let next = at.saturating_add_signed(dir).min(INTERVALS_MS.len() - 1);
+        self.interval_ms = INTERVALS_MS[next];
+    }
+
+    fn move_by(&mut self, snap: &Snapshot, delta: isize) {
+        let view = self.view(snap);
+        if view.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let at = self.selected_index(&view);
+        let to = at.saturating_add_signed(delta).min(view.len() - 1);
+        self.selected = Some(view[to].pid);
+        self.anchor = to;
+        self.ensure_visible(snap);
+    }
+
+    fn ensure_visible(&mut self, snap: &Snapshot) {
+        let view = self.view(snap);
+        let at = self.selected_index(&view);
+        if at < self.scroll {
+            self.scroll = at;
+        } else if at >= self.scroll + self.page {
+            self.scroll = at + 1 - self.page;
+        }
+    }
+
+    /// Keeps the selection on a real row and the scroll inside the list.
+    fn reconcile(&mut self, snap: &Snapshot) {
+        let view = self.view(snap);
+        match view.is_empty() {
+            true => {
+                self.selected = None;
+                self.anchor = 0;
+            }
+            false => {
+                let at = self.selected_index(&view);
+                self.selected = Some(view[at].pid);
+                self.anchor = at;
+            }
+        }
+        self.scroll = self.scroll_for(view.len(), self.page);
+    }
+}
+
+fn nearest_interval(ms: u32) -> u32 {
+    INTERVALS_MS
+        .iter()
+        .copied()
+        .min_by_key(|m| m.abs_diff(ms))
+        .unwrap_or(1000)
+}
+
+fn matches_filter(p: &Process, needle: &str) -> bool {
+    p.name.to_lowercase().contains(needle)
+        || p.command.to_lowercase().contains(needle)
+        || p.user.to_lowercase().contains(needle)
+        || p.pid.to_string().contains(needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, name: &str, cpu: f32, memory: u64) -> Process {
+        Process {
+            pid,
+            name: name.into(),
+            command: format!("/usr/bin/{name} --flag"),
+            user: "root".into(),
+            cpu,
+            memory,
+            ..Process::default()
+        }
+    }
+
+    fn snap(list: Vec<Process>) -> Snapshot {
+        Snapshot { processes: list, ..Snapshot::default() }
+    }
+
+    fn five() -> Snapshot {
+        snap(vec![
+            proc(10, "alpha", 5.0, 500),
+            proc(20, "Bravo", 50.0, 100),
+            proc(30, "charlie", 20.0, 900),
+            proc(40, "delta", 1.0, 300),
+            proc(50, "echo", 20.0, 200),
+        ])
+    }
+
+    fn by_cpu() -> State {
+        let mut st = State::new(1000);
+        st.sort = SortKey::Cpu;
+        st
+    }
+
+    fn pids(state: &State, s: &Snapshot) -> Vec<u32> {
+        state.view(s).iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn default_sort_is_memory_descending_with_pid_tiebreak() {
+        let st = State::new(1000);
+        assert_eq!(pids(&st, &five()), [30, 10, 40, 50, 20]);
+        let mut s = five();
+        s.processes[3].memory = 500;
+        assert_eq!(pids(&st, &s), [30, 10, 40, 50, 20]);
+    }
+
+    #[test]
+    fn sort_keys_and_direction() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Char('c'), &s);
+        assert_eq!(pids(&st, &s), [20, 30, 50, 10, 40]);
+        st.update(Input::Char('m'), &s);
+        assert_eq!(pids(&st, &s), [30, 10, 40, 50, 20]);
+        st.update(Input::Char('p'), &s);
+        assert_eq!(pids(&st, &s), [10, 20, 30, 40, 50]);
+        st.update(Input::Char('n'), &s);
+        assert_eq!(pids(&st, &s), [10, 20, 30, 40, 50]);
+        st.update(Input::Click(Hit::Header(SortKey::Name)), &s);
+        assert_eq!(pids(&st, &s), [50, 40, 30, 20, 10]);
+        st.update(Input::Click(Hit::Header(SortKey::Mem)), &s);
+        assert!(st.desc);
+        st.update(Input::Click(Hit::Header(SortKey::Mem)), &s);
+        assert!(!st.desc);
+    }
+
+    #[test]
+    fn filter_matches_name_command_user_and_pid() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Char('/'), &s);
+        for c in "RAVO".chars() {
+            st.update(Input::Char(c), &s);
+        }
+        assert_eq!(pids(&st, &s), [20]);
+        st.update(Input::Enter, &s);
+        assert_eq!(st.mode, Mode::Normal);
+        assert_eq!(st.filter, "RAVO");
+        st.update(Input::Char('/'), &s);
+        st.update(Input::Esc, &s);
+        assert!(st.filter.is_empty());
+        assert_eq!(pids(&st, &s).len(), 5);
+        st.update(Input::Char('/'), &s);
+        for c in "30".chars() {
+            st.update(Input::Char(c), &s);
+        }
+        assert_eq!(pids(&st, &s), [30]);
+    }
+
+    #[test]
+    fn keys_in_filter_mode_do_not_trigger_commands() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Char('/'), &s);
+        assert_eq!(st.update(Input::Char('q'), &s), Action::None);
+        assert_eq!(st.update(Input::Char('x'), &s), Action::None);
+        assert_eq!(st.filter, "qx");
+        assert_eq!(st.update(Input::Ctrl('c'), &s), Action::Quit);
+    }
+
+    #[test]
+    fn selection_follows_pid_when_order_changes() {
+        let mut s = five();
+        let mut st = by_cpu();
+        st.update(Input::Down, &s);
+        assert_eq!(st.selected, Some(30));
+        s.processes[0].cpu = 99.0;
+        st.update(Input::Tick, &s);
+        assert_eq!(st.selected, Some(30));
+        let view = st.view(&s);
+        assert_eq!(st.selected_index(&view), 2);
+    }
+
+    #[test]
+    fn selection_moves_to_neighbour_when_process_exits() {
+        let mut s = five();
+        let mut st = by_cpu();
+        st.update(Input::Down, &s);
+        st.update(Input::Down, &s);
+        assert_eq!(st.selected, Some(50));
+        s.processes.retain(|p| p.pid != 50);
+        st.update(Input::Tick, &s);
+        assert_eq!(st.selected, Some(10));
+        s.processes.clear();
+        st.update(Input::Tick, &s);
+        assert_eq!(st.selected, None);
+    }
+
+    #[test]
+    fn movement_clamps_and_scroll_follows() {
+        let s = snap((1..=30).map(|i| proc(i, "p", 30.0 - i as f32, 1)).collect());
+        let mut st = State::new(1000);
+        st.set_page(10);
+        st.update(Input::Up, &s);
+        assert_eq!(st.selected, Some(1));
+        st.update(Input::End, &s);
+        assert_eq!(st.selected, Some(30));
+        assert_eq!(st.scroll, 20);
+        st.update(Input::Home, &s);
+        assert_eq!((st.selected, st.scroll), (Some(1), 0));
+        st.update(Input::PageDown, &s);
+        assert_eq!(st.selected, Some(11));
+        assert_eq!(st.scroll, 1);
+        for _ in 0..50 {
+            st.update(Input::Wheel(5), &s);
+        }
+        assert_eq!(st.scroll, 20);
+        st.update(Input::Wheel(-100), &s);
+        assert_eq!(st.scroll, 0);
+    }
+
+    #[test]
+    fn scroll_clamps_when_list_shrinks() {
+        let mut s = snap((1..=30).map(|i| proc(i, "p", 1.0, 1)).collect());
+        let mut st = State::new(1000);
+        st.set_page(10);
+        st.update(Input::End, &s);
+        s.processes.truncate(12);
+        st.update(Input::Tick, &s);
+        assert_eq!(st.scroll, 2);
+        s.processes.truncate(3);
+        st.update(Input::Tick, &s);
+        assert_eq!(st.scroll, 0);
+    }
+
+    #[test]
+    fn click_selects_row_by_pid() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Click(Hit::Row(40)), &s);
+        assert_eq!(st.selected, Some(40));
+    }
+
+    #[test]
+    fn kill_confirm_holds_pid_and_name_from_open() {
+        let mut s = five();
+        let mut st = by_cpu();
+        st.update(Input::Down, &s);
+        st.update(Input::Char('x'), &s);
+        assert_eq!(st.mode, Mode::Confirm { pid: 30, name: "charlie".into(), force: false });
+        s.processes[2].name = "other".into();
+        s.processes.retain(|p| p.pid != 30);
+        st.update(Input::Tick, &s);
+        let action = st.update(Input::Char('y'), &s);
+        assert_eq!(action, Action::Kill { pid: 30, name: "charlie".into(), force: false });
+        assert_eq!(st.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn kill_confirm_cancels_on_anything_else() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Char('X'), &s);
+        assert!(matches!(st.mode, Mode::Confirm { force: true, .. }));
+        assert_eq!(st.update(Input::Char('n'), &s), Action::None);
+        assert_eq!(st.mode, Mode::Normal);
+        st.update(Input::Char('x'), &s);
+        assert_eq!(st.update(Input::Esc, &s), Action::None);
+        assert_eq!(st.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn kill_needs_a_process() {
+        let s = snap(vec![]);
+        let mut st = State::new(1000);
+        st.update(Input::Char('x'), &s);
+        assert_eq!(st.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn quit_keys() {
+        let s = five();
+        for input in [Input::Char('q'), Input::Esc, Input::Ctrl('c')] {
+            assert_eq!(State::new(1000).update(input, &s), Action::Quit);
+        }
+    }
+
+    #[test]
+    fn help_closes_on_any_key() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Char('?'), &s);
+        assert_eq!(st.mode, Mode::Help);
+        assert_eq!(st.update(Input::Char('q'), &s), Action::None);
+        assert_eq!(st.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn pause_and_interval_limits() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Char(' '), &s);
+        assert!(st.paused);
+        for _ in 0..20 {
+            st.update(Input::Char('+'), &s);
+        }
+        assert_eq!(st.interval_ms, 5000);
+        for _ in 0..20 {
+            st.update(Input::Char('-'), &s);
+        }
+        assert_eq!(st.interval_ms, 250);
+        assert_eq!(State::new(10).interval_ms, 250);
+        assert_eq!(State::new(99_999).interval_ms, 5000);
+    }
+
+    #[test]
+    fn notice_expires() {
+        let mut st = State::new(1000);
+        let now = Instant::now();
+        st.set_notice("sent".into(), true, now + std::time::Duration::from_secs(3));
+        assert!(!st.expire(now));
+        assert!(st.expire(now + std::time::Duration::from_secs(4)));
+        assert!(st.notice.is_none());
+    }
+
+    #[test]
+    fn arrows_cycle_sort_in_column_order_and_wrap() {
+        let s = five();
+        let mut st = State::new(1000);
+        assert_eq!(st.sort, SortKey::Mem);
+        st.update(Input::Right, &s);
+        assert_eq!((st.sort, st.desc), (SortKey::Pid, false));
+        st.update(Input::Right, &s);
+        assert_eq!((st.sort, st.desc), (SortKey::Name, false));
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::User);
+        st.update(Input::Right, &s);
+        assert_eq!((st.sort, st.desc), (SortKey::Cpu, true));
+        st.update(Input::Left, &s);
+        st.update(Input::Left, &s);
+        st.update(Input::Left, &s);
+        assert_eq!(st.sort, SortKey::Pid);
+        st.update(Input::Left, &s);
+        assert_eq!((st.sort, st.desc), (SortKey::Mem, true));
+    }
+
+    #[test]
+    fn arrows_skip_hidden_columns() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.set_columns(vec![SortKey::Pid, SortKey::Name, SortKey::Cpu, SortKey::Mem]);
+        st.update(Input::Char('n'), &s);
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Cpu);
+        st.update(Input::Left, &s);
+        assert_eq!(st.sort, SortKey::Name);
+        // A sort on a column that just vanished still moves somewhere visible.
+        st.sort = SortKey::User;
+        st.update(Input::Right, &s);
+        assert_eq!(st.sort, SortKey::Cpu);
+        st.sort = SortKey::User;
+        st.update(Input::Left, &s);
+        assert_eq!(st.sort, SortKey::Name);
+    }
+
+    #[test]
+    fn user_sort_is_alphabetical() {
+        let mut s = five();
+        s.processes[1].user = "alice".into();
+        let mut st = State::new(1000);
+        st.update(Input::Click(Hit::Header(SortKey::User)), &s);
+        assert_eq!(pids(&st, &s)[0], 20);
+    }
+
+    #[test]
+    fn arrows_do_nothing_in_filter_help_and_confirm() {
+        let s = five();
+        for key in ['/', '?', 'x'] {
+            let mut st = State::new(1000);
+            st.update(Input::Char(key), &s);
+            let mode = st.mode.clone();
+            st.update(Input::Right, &s);
+            assert_eq!(st.sort, SortKey::Mem);
+            if key == '/' {
+                assert_eq!(st.mode, mode);
+                st.update(Input::Left, &s);
+                assert_eq!(st.sort, SortKey::Mem);
+            }
+        }
+    }
+
+    #[test]
+    fn sorting_keeps_selection_on_pid() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Down, &s);
+        let pid = st.selected;
+        st.update(Input::Right, &s);
+        assert_eq!(st.selected, pid);
+    }
+
+    #[test]
+    fn enter_opens_pane_for_selection_and_toggles() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Down, &s);
+        assert_eq!(st.selected, Some(10));
+        st.update(Input::Enter, &s);
+        assert_eq!(st.pane.as_ref().map(|p| p.pid), Some(10));
+        assert_eq!(st.take_refresh(), Some((10, None)));
+        assert_eq!(st.take_refresh(), None);
+        st.update(Input::Enter, &s);
+        assert!(st.pane.is_none());
+    }
+
+    #[test]
+    fn enter_on_another_process_switches() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        assert_eq!(st.pane.as_ref().map(|p| p.pid), Some(30));
+        st.update(Input::Down, &s);
+        st.update(Input::Enter, &s);
+        assert_eq!(st.pane.as_ref().map(|p| p.pid), Some(10));
+    }
+
+    #[test]
+    fn enter_with_nothing_selected_opens_first_visible_row() {
+        let s = snap((1..=30).map(|i| proc(i, "p", 1.0, 1000 - u64::from(i))).collect());
+        let mut st = State::new(1000);
+        st.set_page(10);
+        st.scroll = 5;
+        assert_eq!(st.selected, None);
+        st.update(Input::Enter, &s);
+        assert_eq!(st.selected, Some(6));
+        assert_eq!(st.pane.as_ref().map(|p| p.pid), Some(6));
+    }
+
+    #[test]
+    fn pane_stays_on_its_pid_while_selection_moves() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        st.update(Input::Down, &s);
+        st.update(Input::Down, &s);
+        assert_eq!(st.pane.as_ref().map(|p| p.pid), Some(30));
+        assert_ne!(st.selected, Some(30));
+    }
+
+    #[test]
+    fn esc_order_is_pane_then_quit_and_filter_input_first() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        st.update(Input::Char('/'), &s);
+        st.update(Input::Char('a'), &s);
+        assert_eq!(st.update(Input::Esc, &s), Action::None);
+        assert!(st.pane.is_some() && st.filter.is_empty());
+        assert_eq!(st.update(Input::Esc, &s), Action::None);
+        assert!(st.pane.is_none());
+        assert_eq!(st.update(Input::Esc, &s), Action::Quit);
+        st.update(Input::Enter, &s);
+        st.update(Input::Char('?'), &s);
+        st.update(Input::Esc, &s);
+        assert!(st.pane.is_some());
+    }
+
+    #[test]
+    fn enter_in_filter_input_still_confirms() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Char('/'), &s);
+        st.update(Input::Enter, &s);
+        assert_eq!(st.mode, Mode::Normal);
+        assert!(st.pane.is_none());
+    }
+
+    #[test]
+    fn tick_records_cpu_history_and_asks_for_details() {
+        let mut s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        st.take_refresh();
+        s.processes[2].cpu = 42.0;
+        st.update(Input::Tick, &s);
+        assert_eq!(st.pane.as_ref().map(|p| p.cpu.last()), Some(42.0));
+        assert_eq!(st.take_refresh(), Some((30, None)));
+    }
+
+    #[test]
+    fn pane_marks_exit_and_keeps_last_values() {
+        let mut s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        st.take_refresh();
+        st.set_details(30, Some(Details { pid: 30, start: 77, name: "charlie".into(), ..Details::default() }));
+        st.update(Input::Tick, &s);
+        assert_eq!(st.take_refresh(), Some((30, Some(77))));
+        st.set_details(30, None);
+        let pane = st.pane.as_ref().expect("pane");
+        assert!(pane.exited);
+        assert_eq!(pane.data.as_ref().map(|d| d.start), Some(77));
+        s.processes.retain(|p| p.pid != 30);
+        st.update(Input::Tick, &s);
+        assert_eq!(st.take_refresh(), None);
+        assert!(st.pane.as_ref().is_some_and(|p| p.exited));
+    }
+
+    #[test]
+    fn pane_marks_exit_when_process_leaves_the_list() {
+        let mut s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        s.processes.retain(|p| p.pid != 30);
+        st.update(Input::Tick, &s);
+        assert!(st.pane.as_ref().is_some_and(|p| p.exited));
+    }
+
+    #[test]
+    fn late_details_for_a_closed_pane_are_ignored() {
+        let s = five();
+        let mut st = State::new(1000);
+        st.update(Input::Enter, &s);
+        st.update(Input::Enter, &s);
+        st.set_details(30, None);
+        assert!(st.pane.is_none());
+    }
+}

@@ -1,0 +1,466 @@
+//! A cell-aligned canvas: tiny-skia pixels plus the text runs that go over them.
+
+use tiny_skia::{
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
+    Pixmap, Point, Rect as SkRect, SpreadMode, Stroke, Transform,
+};
+
+use super::state::Hit;
+use super::theme::{Rgb, Theme};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Rect {
+    pub fn new(col: u16, row: u16, cols: u16, rows: u16) -> Self {
+        Self { col, row, cols, rows }
+    }
+
+    pub fn right(self) -> u16 {
+        self.col.saturating_add(self.cols)
+    }
+
+    pub fn bottom(self) -> u16 {
+        self.row.saturating_add(self.rows)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.cols == 0 || self.rows == 0
+    }
+
+    pub fn inset(self, x: u16, y: u16) -> Rect {
+        Rect::new(
+            self.col.saturating_add(x).min(self.right()),
+            self.row.saturating_add(y).min(self.bottom()),
+            self.cols.saturating_sub(x * 2),
+            self.rows.saturating_sub(y * 2),
+        )
+    }
+
+    pub fn contains(self, col: u16, row: u16) -> bool {
+        col >= self.col && col < self.right() && row >= self.row && row < self.bottom()
+    }
+
+    pub fn intersects(self, o: Rect) -> bool {
+        !self.is_empty()
+            && !o.is_empty()
+            && self.col < o.right()
+            && o.col < self.right()
+            && self.row < o.bottom()
+            && o.row < self.bottom()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Rgb,
+    pub bold: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub col: u16,
+    pub row: u16,
+    pub text: String,
+    pub style: Style,
+}
+
+impl Run {
+    pub fn width(&self) -> u16 {
+        tgk::TextLayer::width_of(&self.text)
+    }
+}
+
+pub struct Canvas {
+    pub pm: Pixmap,
+    pub runs: Vec<Run>,
+    pub hits: Vec<(Rect, Hit)>,
+    #[allow(dead_code)]
+    pub cols: u16,
+    pub rows: u16,
+    pub cw: f32,
+    pub ch: f32,
+    /// Pixels per 1x logical pixel; cells are 10x20 at 1x.
+    pub s: f32,
+    pub clip: Rect,
+    pub theme: Theme,
+}
+
+fn color(c: Rgb, alpha: f32) -> Color {
+    Color::from_rgba8(c.0, c.1, c.2, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn paint(c: Rgb, alpha: f32) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(color(c, alpha));
+    p.anti_alias = true;
+    // Opaque paint needs no blending, and Source skips the slow read-modify-write path.
+    if alpha >= 1.0 {
+        p.blend_mode = tiny_skia::BlendMode::Source;
+    }
+    p
+}
+
+pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let k = r * 0.552_285;
+    let (x2, y2) = (x + w, y + h);
+    let mut b = PathBuilder::new();
+    b.move_to(x + r, y);
+    b.line_to(x2 - r, y);
+    b.cubic_to(x2 - r + k, y, x2, y + r - k, x2, y + r);
+    b.line_to(x2, y2 - r);
+    b.cubic_to(x2, y2 - r + k, x2 - r + k, y2, x2 - r, y2);
+    b.line_to(x + r, y2);
+    b.cubic_to(x + r - k, y2, x, y2 - r + k, x, y2 - r);
+    b.line_to(x, y + r);
+    b.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    b.close();
+    b.finish()
+}
+
+/// Which side of the baseline a graph grows to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Grow {
+    Up,
+    Down,
+}
+
+impl Canvas {
+    pub fn new(cols: u16, rows: u16, cell: (u32, u32), theme: &Theme) -> Self {
+        let (w, h) = (u32::from(cols).max(1) * cell.0, u32::from(rows).max(1) * cell.1);
+        let mut pm = Pixmap::new(w, h).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
+        pm.fill(color(theme.bg, 1.0));
+        Self {
+            pm,
+            runs: Vec::new(),
+            hits: Vec::new(),
+            cols,
+            rows,
+            cw: cell.0 as f32,
+            ch: cell.1 as f32,
+            s: cell.1 as f32 / 20.0,
+            clip: Rect::new(0, 0, cols, rows),
+            theme: theme.clone(),
+        }
+    }
+
+    pub fn px(&self, col: u16, row: u16) -> (f32, f32) {
+        (f32::from(col) * self.cw, f32::from(row) * self.ch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, alpha: f32) {
+        if let Some(path) = rrect_path(x, y, w, h, r) {
+            self.pm.fill_path(&path, &paint(c, alpha), FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    /// A card aligned to cells, inset a few pixels so neighbours leave a gap.
+    pub fn card(&mut self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        let (x, y) = self.px(r.col, r.row);
+        let inset = 3.0 * self.s;
+        let fill = self.theme.card;
+        self.fill_rrect(
+            x + inset,
+            y + inset,
+            f32::from(r.cols) * self.cw - inset * 2.0,
+            f32::from(r.rows) * self.ch - inset * 2.0,
+            7.0 * self.s,
+            fill,
+            1.0,
+        );
+    }
+
+    /// A highlight over whole cell rows.
+    pub fn row_highlight(&mut self, r: Rect, c: Rgb) {
+        let (x, y) = self.px(r.col, r.row);
+        self.fill_rrect(x, y + self.s, f32::from(r.cols) * self.cw, self.ch - 2.0 * self.s, 5.0 * self.s, c, 1.0);
+    }
+
+    /// A rounded usage bar in cell row `row`, `cols` wide. `frac` is 0..=1; `ghost` draws a fainter
+    /// second segment (such as cached memory) after the first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bar(&mut self, col: u16, row: u16, cols: u16, thick: f32, frac: f32, fill: Rgb, ghost: f32) {
+        if cols == 0 || row >= self.rows {
+            return;
+        }
+        let (x, y) = self.px(col, row);
+        let w = f32::from(cols) * self.cw;
+        let h = (thick * self.ch).round().max(2.0);
+        let y = y + ((self.ch - h) / 2.0).round();
+        let (track, r) = (self.theme.track, h / 2.0);
+        self.fill_rrect(x, y, w, h, r, track, 1.0);
+        let min = h.min(w);
+        // A share that prints as 0% must not show the rounded end cap as a dot.
+        let frac = if frac < 0.005 { 0.0 } else { frac };
+        let used = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { min } else { 0.0 });
+        let ghost_w = (w * ghost.clamp(0.0, 1.0)).min(w - used.min(w));
+        if ghost_w > 0.0 {
+            self.fill_rrect(x, y, (used + ghost_w).min(w), h, r, fill, 0.30);
+        }
+        if used > 0.0 {
+            self.fill_rrect(x, y, used.min(w), h, r, fill, 1.0);
+        }
+    }
+
+    /// Draws a faint grid for the plot rectangle (pixels).
+    pub fn grid(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let c = self.theme.grid;
+        for i in 1..4 {
+            let gy = (y + h * i as f32 / 4.0).round();
+            self.fill_rrect(x, gy, w, self.s.max(1.0), 0.0, c, 1.0);
+        }
+    }
+
+    /// A smooth line with a soft fill. `vals` are 0..=1, oldest first; the newest sits at the right edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graph(&mut self, x: f32, y: f32, w: f32, h: f32, vals: &[f32], c: Rgb, grow: Grow) {
+        if w < 4.0 || h < 4.0 || vals.is_empty() {
+            return;
+        }
+        let step = (self.cw / 2.0).max(2.0);
+        let fit = (w / step) as usize + 1;
+        let vals = &vals[vals.len().saturating_sub(fit)..];
+        let pad = 2.0 * self.s;
+        let (base, span) = match grow {
+            Grow::Up => (y + h - pad, h - pad * 2.0),
+            Grow::Down => (y + pad, h - pad * 2.0),
+        };
+        let sign = if grow == Grow::Up { -1.0 } else { 1.0 };
+        let right = x + w;
+        let n = vals.len();
+        let pts: Vec<(f32, f32)> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                (right - (n - 1 - i) as f32 * step, base + sign * v * span)
+            })
+            .collect();
+
+        let trace = |pb: &mut PathBuilder| {
+            for i in 0..n.saturating_sub(1) {
+                let (p0, p1, p2) = (pts[i.saturating_sub(1)], pts[i], pts[i + 1]);
+                let p3 = pts[(i + 2).min(n - 1)];
+                let (lo, hi) = (p1.1.min(p2.1), p1.1.max(p2.1));
+                let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, (p1.1 + (p2.1 - p0.1) / 6.0).clamp(lo, hi));
+                let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, (p2.1 - (p3.1 - p1.1) / 6.0).clamp(lo, hi));
+                pb.cubic_to(c1.0, c1.1, c2.0, c2.1, p2.0, p2.1);
+            }
+        };
+        let mut line = PathBuilder::new();
+        line.move_to(pts[0].0, pts[0].1);
+        if n == 1 {
+            line.line_to(pts[0].0 + 0.01, pts[0].1);
+        }
+        trace(&mut line);
+        let Some(line) = line.finish() else { return };
+
+        let mut area = PathBuilder::new();
+        area.move_to(pts[0].0, base);
+        area.line_to(pts[0].0, pts[0].1);
+        trace(&mut area);
+        area.line_to(pts[n - 1].0, base);
+        area.close();
+        if let Some(area) = area.finish() {
+            let (top, bottom) = match grow {
+                Grow::Up => (y, base),
+                Grow::Down => (y + h, base),
+            };
+            let stops = vec![
+                GradientStop::new(0.0, color(c, 0.36)),
+                GradientStop::new(1.0, color(c, 0.02)),
+            ];
+            let mut p = Paint { anti_alias: true, ..Paint::default() };
+            if let Some(shader) = LinearGradient::new(
+                Point::from_xy(0.0, top),
+                Point::from_xy(0.0, bottom),
+                stops,
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                p.shader = shader;
+                self.pm.fill_path(&area, &p, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        let stroke = Stroke { width: 1.75 * self.s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        self.pm.stroke_path(&line, &paint(c, 1.0), &stroke, Transform::identity(), None);
+    }
+
+    /// A 1px hairline across `w` pixels.
+    pub fn hline(&mut self, x: f32, y: f32, w: f32, c: Rgb) {
+        if let Some(r) = SkRect::from_xywh(x, y.round(), w.max(0.0), self.s.max(1.0)) {
+            self.pm.fill_rect(r, &paint(c, 1.0), Transform::identity(), None);
+        }
+    }
+
+    pub fn put(&mut self, col: u16, row: u16, text: &str, style: Style) {
+        let clip = self.clip;
+        if !clip.contains(col, row) {
+            return;
+        }
+        let max = clip.right() - col;
+        let clean = super::format::clean(text);
+        let cut = cut_to(&clean, max);
+        // First text wins: a panel that squeezes into a tiny cell never overprints another.
+        let end = col + tgk::TextLayer::width_of(&cut);
+        let taken = self.runs.iter().any(|r| r.row == row && r.col < end && col < r.col + r.width());
+        if !cut.is_empty() && !taken {
+            self.runs.push(Run { col, row, text: cut, style });
+        }
+    }
+
+    /// Text ending at `end` (exclusive), cut with an ellipsis to `max` columns.
+    pub fn put_right(&mut self, end: u16, row: u16, max: u16, text: &str, style: Style) {
+        let clean = super::format::clean(text);
+        let fitted = tgk::TextLayer::truncate(&clean, max);
+        let w = tgk::TextLayer::width_of(&fitted);
+        self.put(end.saturating_sub(w), row, &fitted, style);
+    }
+
+    /// Text cut with an ellipsis to `max` columns.
+    pub fn put_fit(&mut self, col: u16, row: u16, max: u16, text: &str, style: Style) {
+        let clean = super::format::clean(text);
+        self.put(col, row, &tgk::TextLayer::truncate(&clean, max), style);
+    }
+
+    /// Draws segments left to right and returns the width used.
+    pub fn segs(&mut self, col: u16, row: u16, segs: &[(&str, Style)]) -> u16 {
+        let mut at = col;
+        for (text, style) in segs {
+            self.put(at, row, text, *style);
+            at = at.saturating_add(tgk::TextLayer::width_of(&super::format::clean(text)));
+        }
+        at - col
+    }
+
+    pub fn segs_width(segs: &[(&str, Style)]) -> u16 {
+        segs.iter().map(|(t, _)| tgk::TextLayer::width_of(&super::format::clean(t))).sum()
+    }
+
+    /// Draws segments ending at `end`; draws nothing when they do not fit inside the clip.
+    pub fn segs_right(&mut self, end: u16, row: u16, segs: &[(&str, Style)]) {
+        let w = Self::segs_width(segs);
+        if end >= self.clip.col.saturating_add(w) {
+            self.segs(end - w, row, segs);
+        }
+    }
+
+    /// Clears text and hit areas under `r`, keeping the parts of runs that lie outside it.
+    pub fn knock_out(&mut self, r: Rect) {
+        self.hits.retain(|(h, _)| !h.intersects(r));
+        let mut kept = Vec::with_capacity(self.runs.len());
+        for run in self.runs.drain(..) {
+            let line = Rect::new(run.col, run.row, run.width(), 1);
+            if !line.intersects(r) {
+                kept.push(run);
+                continue;
+            }
+            let (mut left, mut right) = (String::new(), String::new());
+            let (mut col, mut right_col) = (run.col, None);
+            for ch in run.text.chars() {
+                let mut buf = [0u8; 4];
+                let w = tgk::TextLayer::width_of(ch.encode_utf8(&mut buf));
+                if col + w <= r.col {
+                    left.push(ch);
+                } else if col >= r.right() {
+                    right_col.get_or_insert(col);
+                    right.push(ch);
+                }
+                col += w;
+            }
+            if !left.is_empty() {
+                kept.push(Run { text: left, ..run.clone() });
+            }
+            if let Some(c) = right_col {
+                kept.push(Run { col: c, text: right, ..run });
+            }
+        }
+        self.runs = kept;
+    }
+
+    pub fn style(&self, fg: Rgb) -> Style {
+        Style { fg, bold: false }
+    }
+
+    pub fn bold(&self, fg: Rgb) -> Style {
+        Style { fg, bold: true }
+    }
+}
+
+/// Cut text to at most `max` columns without an ellipsis.
+pub fn cut_to(text: &str, max: u16) -> String {
+    let mut used = 0u16;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let w = tgk::TextLayer::width_of(ch.encode_utf8(&mut buf));
+        if used + w > max {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_inset_never_underflows() {
+        let r = Rect::new(2, 2, 3, 1).inset(5, 5);
+        assert!(r.is_empty());
+        assert!(r.right() >= r.col);
+    }
+
+    #[test]
+    fn rect_intersection() {
+        let a = Rect::new(0, 0, 4, 4);
+        assert!(a.intersects(Rect::new(3, 3, 4, 4)));
+        assert!(!a.intersects(Rect::new(4, 0, 4, 4)));
+        assert!(!a.intersects(Rect::new(0, 0, 0, 4)));
+    }
+
+    #[test]
+    fn cut_respects_wide_chars() {
+        assert_eq!(cut_to("ab\u{4e2d}d", 3), "ab");
+        assert_eq!(cut_to("ab\u{4e2d}d", 4), "ab\u{4e2d}");
+    }
+
+    #[test]
+    fn put_clips_to_the_clip_rect_and_strips_controls() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(20, 5, (10, 20), &t);
+        cv.clip = Rect::new(2, 1, 5, 1);
+        let st = cv.style(t.fg);
+        cv.put(2, 1, "he\x1bllo world", st);
+        cv.put(2, 2, "outside", st);
+        cv.put(9, 1, "outside", st);
+        assert_eq!(cv.runs.len(), 1);
+        assert_eq!(cv.runs[0].text, "hello");
+    }
+
+    #[test]
+    fn graph_handles_degenerate_input() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(10, 5, (10, 20), &t);
+        cv.graph(0.0, 0.0, 50.0, 40.0, &[], t.cpu, Grow::Up);
+        cv.graph(0.0, 0.0, 50.0, 40.0, &[0.5], t.cpu, Grow::Up);
+        cv.graph(0.0, 0.0, 50.0, 40.0, &[f32::NAN, 2.0, -1.0], t.cpu, Grow::Down);
+        cv.graph(0.0, 0.0, 1.0, 1.0, &[0.5, 0.2], t.cpu, Grow::Up);
+    }
+}

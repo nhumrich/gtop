@@ -1,0 +1,54 @@
+# gtop
+
+gtop is a system monitor for the terminal. It shows CPU, memory, GPU, network, disks and processes in one calm screen.
+
+gtop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result looks like a small desktop app inside the terminal.
+
+## Requirements
+
+- A terminal that supports the Kitty graphics protocol, for example Ghostty or kitty.
+- Linux.
+- Rust 2024 edition to build.
+
+## Install
+
+    cargo install --path .
+
+## Run
+
+    gtop
+    gtop --interval 500
+    gtop --demo
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| j k, Up Down, PgUp PgDn, Home End | Move the selection |
+| Mouse wheel | Scroll the list |
+| Click a row | Select the process |
+| Click a header | Sort by that column. Click again to reverse. |
+| Left Right | Sort by the previous or next column (PID, NAME, USER, CPU, MEM). Hidden columns are skipped. |
+| c m p n | Sort by CPU, memory, PID or name |
+| Enter | Open the detail pane for the selected process. Enter on the same process closes it. Enter on another process shows that one. |
+| / | Filter. Enter keeps the filter. Esc clears it. |
+| x | Send TERM to the selected process (asks first) |
+| X | Send KILL to the selected process (asks first) |
+| Space | Pause or resume |
+| + - | Longer or shorter sample interval (250 ms to 5 s) |
+| ? | Show help |
+| Esc | Close the open window, then the filter input, then the detail pane, then clear the filter, then quit |
+| q, Ctrl+C | Quit |
+
+The default sort is memory, largest first. The detail pane shows the name, PID, state, user, parent, run time, threads, CPU history, memory, disk rates and totals, working directory, and the full command. A dash means the system hides the value. The pane stays open with an "exited" label when the process ends.
+
+## Flags
+
+| Flag | Meaning |
+| --- | --- |
+| `--interval <ms>` | Sample interval. Default 1000. |
+| `--demo` | Use fake data. |
+| `--snapshot <file.svg>` | Write one frame as an SVG file and exit. |
+| `--size <COLSxROWS>` | Frame size for `--snapshot`. Default 160x45. |
+| `--help` | Show help. |
+| `--version` | Show the version. |
