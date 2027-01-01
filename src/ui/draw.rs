@@ -555,10 +555,9 @@ pub fn heat_strips(h: u32, n: usize) -> Vec<Strip> {
 pub fn heat_color(t: &Theme, pct: f32) -> Rgb {
     let idle = t.card.mix(t.fg, 0.06);
     let p = if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 };
-    if p < 50.0 {
-        idle.mix(t.cpu, (p / 50.0).powf(1.2))
-    } else if p < 80.0 {
-        t.cpu.mix(t.warn, ((p - 50.0) / 30.0).powi(2))
+    // A blend from the blue accent to the orange warning passes through grey, so the hue steps at 80 as in `Theme::level`.
+    if p < 80.0 {
+        idle.mix(t.cpu, p / 80.0)
     } else if p < 92.0 {
         t.warn.mix(t.crit, (p - 80.0) / 12.0)
     } else {
@@ -688,7 +687,13 @@ mod tests {
             assert_eq!(heat_color(&t, 100.0), t.crit);
             assert_eq!(heat_color(&t, 92.0), t.crit);
             assert_eq!(heat_color(&t, 80.0), t.warn);
-            assert_eq!(heat_color(&t, 50.0), t.cpu);
+            for i in 0..=79 {
+                let (a, b) = (t.card.mix(t.fg, 0.06), t.cpu);
+                let c = heat_color(&t, i as f32);
+                let within = |c: u8, a: u8, b: u8| (a.min(b)..=a.max(b)).contains(&c);
+                assert!(within(c.0, a.0, b.0) && within(c.1, a.1, b.1) && within(c.2, a.2, b.2), "{i}% is a shade of the accent, not a blend with warn");
+            }
+            assert!(heat_color(&t, 50.0) != heat_color(&t, 79.0), "mid loads differ");
             let idle = heat_color(&t, 0.0);
             assert!(idle != t.card && (i32::from(idle.0) - i32::from(t.card.0)).abs() < 24, "idle hugs the card");
             assert!(heat_color(&t, 15.0) != idle, "low load shows");
