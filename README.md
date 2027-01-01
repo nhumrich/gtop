@@ -16,7 +16,7 @@ The tree shows which process started which:
 
 ## Requirements
 
-- A terminal that supports the Kitty graphics protocol, for example Ghostty or kitty.
+- A terminal that supports the Kitty graphics protocol, for example Ghostty, kitty, herdr.
 - Linux.
 - Rust 1.100 or later, only to build from source.
 
@@ -90,15 +90,6 @@ gtop reads `$XDG_CONFIG_HOME/gtop/config.toml`. If `XDG_CONFIG_HOME` is not set,
     per_core = false   # show process CPU as a share of one core
 
 Flags override the file. An unknown key or a bad value prints the file, the key and the reason, and gtop exits with a non-zero code before it draws anything.
-
-## Release
-
-Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit. Then push a tag with the same version:
-
-    git tag v0.1.0
-    git push origin main v0.1.0
-
-GitHub Actions tests and builds the binaries, then creates the release.
 
 ## License
 
