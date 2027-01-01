@@ -6,7 +6,7 @@ use crate::ui::state::{SortKey, State};
 
 const SORT_NAMES: &str = "cpu, cpu-direct, mem, pid, name, user, threads or command";
 
-pub const KEYS: [&str; 6] = ["sort", "reverse", "interval", "tree", "per_core", "heatmap"];
+pub const KEYS: [&str; 7] = ["sort", "reverse", "interval", "tree", "boxes", "per_core", "heatmap"];
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
@@ -16,6 +16,7 @@ pub struct Config {
     pub reverse: bool,
     pub interval: Option<u32>,
     pub tree: bool,
+    pub boxes: bool,
     pub per_core: bool,
     pub heatmap: bool,
 }
@@ -56,6 +57,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, String> {
             }
             "reverse" => out.reverse = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "tree" => out.tree = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
+            "boxes" => out.boxes = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "per_core" => out.per_core = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "heatmap" => out.heatmap = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "interval" => {
@@ -95,6 +97,7 @@ pub fn apply(config: &Config, state: &mut State) {
         state.desc = !state.desc;
     }
     state.tree = config.tree;
+    state.boxes = config.boxes;
     state.per_core = config.per_core;
     state.heatmap = config.heatmap;
 }
@@ -114,10 +117,10 @@ mod tests {
 
     #[test]
     fn reads_every_key() {
-        let c = p("sort = \"cpu\"\nreverse = true\ninterval = 500\ntree = true\nper_core = true\nheatmap = true\n").unwrap();
+        let c = p("sort = \"cpu\"\nreverse = true\ninterval = 500\ntree = true\nboxes = true\nper_core = true\nheatmap = true\n").unwrap();
         assert_eq!(
             c,
-            Config { sort: Some(SortKey::Cpu), cpu_direct: false, reverse: true, interval: Some(500), tree: true, per_core: true, heatmap: true }
+            Config { sort: Some(SortKey::Cpu), cpu_direct: false, reverse: true, interval: Some(500), tree: true, boxes: true, per_core: true, heatmap: true }
         );
     }
 
@@ -191,6 +194,16 @@ mod tests {
         let path = Path::new("/nonexistent-dir-for-otop-test/config.toml");
         assert_eq!(load(path, false).unwrap(), Config::default());
         assert!(load(path, true).unwrap_err().contains("/nonexistent-dir-for-otop-test/config.toml"));
+    }
+
+    #[test]
+    fn boxes_key_parses_and_applies() {
+        assert!(p("boxes = true").unwrap().boxes);
+        assert!(!p("").unwrap().boxes);
+        assert!(p("boxes = \"yes\"").unwrap_err().contains("`boxes`"));
+        let mut s = State::new(1000);
+        apply(&Config { boxes: true, ..Config::default() }, &mut s);
+        assert!(s.boxes);
     }
 
     #[test]

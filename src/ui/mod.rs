@@ -1,5 +1,6 @@
 //! The screen: `render` turns a snapshot and the input state into pixels plus text runs.
 
+pub mod boxes;
 pub mod demo;
 pub mod detail;
 pub mod draw;
@@ -37,17 +38,19 @@ impl Scene {
 
 /// What the table shows at this size: list rows, and the sortable columns that fit.
 pub struct TableFit {
+    /// The card has room for the treemap.
+    pub boxes: bool,
     pub page: usize,
     pub sorts: Vec<state::SortKey>,
 }
 
 pub fn table_fit(cols: u16, rows: u16, snap: &Snapshot, pane_open: bool) -> TableFit {
     let Some(card) = layout::plan(cols, rows, snap).table() else {
-        return TableFit { page: 1, sorts: Vec::new() };
+        return TableFit { boxes: false, page: 1, sorts: Vec::new() };
     };
     let c = panels::content(card);
     let pane = if pane_open { detail::fit(c).rows } else { 0 };
-    TableFit { page: usize::from(c.rows.saturating_sub(2 + pane)).max(1), sorts: panels::sortable(c.cols) }
+    TableFit { boxes: boxes::fits(c), page: usize::from(c.rows.saturating_sub(2 + pane)).max(1), sorts: panels::sortable(c.cols) }
 }
 
 pub fn render(snap: &Snapshot, state: &State, size: (u16, u16), cell: (u32, u32), theme: &Theme) -> Scene {
@@ -125,6 +128,11 @@ mod tests {
         let (_, gone) = with_pane(true);
         let mut tree = with_pane(false).1;
         let mut tree_core = State::new(1000);
+        let mut boxed = with_pane(false).1;
+        boxed.boxes = true;
+        let mut boxed_filter = State::new(1000);
+        boxed_filter.boxes = true;
+        boxed_filter.filter = "a".into();
         for state in [&mut tree, &mut tree_core] {
             for key in ['t', 'i', '['] {
                 state.update(state::Input::Char(key), &snap);
@@ -141,7 +149,7 @@ mod tests {
                     continue;
                 }
                 check_text(&scene(cols, rows, &plain));
-                for state in [&open, &gone, &tree, &tree_core] {
+                for state in [&open, &gone, &tree, &tree_core, &boxed, &boxed_filter] {
                     check_text(&render(&snap, state, (cols, rows), (10, 20), &theme));
                 }
                 check_text(&render(&snap, &heat, (cols, rows), (10, 20), &theme));
@@ -149,6 +157,61 @@ mod tests {
                 check_text(&render(&Snapshot::default(), &heat, (cols, rows), (10, 20), &theme));
             }
         }
+    }
+
+    fn boxes_scene(cols: u16, rows: u16) -> (Scene, State) {
+        let snap = demo::snapshot();
+        let mut state = State::new(1000);
+        state.boxes = true;
+        let fit = table_fit(cols, rows, &snap, false);
+        state.set_boxes_room(fit.boxes);
+        (render(&snap, &state, (cols, rows), (10, 20), &Theme::new(None, None)), state)
+    }
+
+    #[test]
+    fn boxes_view_draws_boxes_not_rows_and_names_itself() {
+        let (s, state) = boxes_scene(160, 45);
+        assert!(state.boxes_shown());
+        assert!(s.text.iter().any(|r| r.text.contains("boxes")));
+        assert!(!s.text.iter().any(|r| r.text.starts_with("PID")), "no list header");
+        assert!(!s.hits.iter().any(|(_, h)| matches!(h, Hit::Row(_) | Hit::Header(_))));
+        assert!(s.text.iter().any(|r| r.style.bold && r.text.chars().any(char::is_alphabetic)), "box names");
+    }
+
+    #[test]
+    fn boxes_text_stays_inside_the_card_content() {
+        let snap = demo::snapshot();
+        let (s, _) = boxes_scene(160, 45);
+        let card = layout::plan(160, 45, &snap).table().expect("table");
+        let c = panels::content(card);
+        let area = Rect::new(c.col, c.row + 1, c.cols, c.rows - 1);
+        let named: Vec<_> = s.text.iter().filter(|r| r.row >= area.row && r.row < area.bottom() && r.col >= area.col).collect();
+        assert!(named.len() > 3);
+        for r in named {
+            assert!(r.col + r.width() <= area.right(), "{r:?} leaves {area:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_card_shows_the_list_and_list_keys() {
+        let snap = demo::snapshot();
+        let small = (8..120u16)
+            .flat_map(|cols| (6..30u16).map(move |rows| (cols, rows)))
+            .find(|(cols, rows)| layout::plan(*cols, *rows, &snap).table().is_some() && !table_fit(*cols, *rows, &snap, false).boxes)
+            .expect("a size with a table card too small for boxes");
+        let (s, mut state) = boxes_scene(small.0, small.1);
+        assert!(state.boxes && !state.boxes_shown(), "{small:?}");
+        assert!(!s.text.iter().any(|r| r.text.contains("boxes")), "{small:?}: title must not claim boxes");
+        state.update(state::Input::Char('x'), &snap);
+        assert!(matches!(state.mode, Mode::Confirm { .. }));
+    }
+
+    #[test]
+    fn footer_lists_only_working_keys_while_boxes_show() {
+        let (s, _) = boxes_scene(200, 45);
+        let text: Vec<&str> = s.text.iter().map(|r| r.text.as_str()).collect();
+        assert!(text.contains(&"b") && text.contains(&"t"));
+        assert!(!text.contains(&"x") && !text.contains(&"X") && !text.contains(&"Enter") && !text.contains(&"j/k"));
     }
 
     #[test]
@@ -222,7 +285,7 @@ mod tests {
         let c = panels::content(card);
         assert!(s.text.iter().any(|r| r.row == c.row && r.text.starts_with("CPU")));
         let labels: Vec<&Run> = s.text.iter().filter(|r| r.col == c.col && r.row > c.row && r.row < c.bottom()).collect();
-        assert!(labels.len() >= 3 && labels.iter().any(|r| r.text.trim() == "0"), "{labels:?}");
+        assert!(labels.len() >= 3, "{labels:?}");
         let mut rows: Vec<u16> = labels.iter().map(|r| r.row).collect();
         rows.dedup();
         assert_eq!(rows.len(), labels.len(), "one label per text row");

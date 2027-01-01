@@ -2,6 +2,7 @@
 
 use super::draw::{self, Canvas, Grow, Rect, Style};
 use super::detail;
+use super::boxes;
 use super::tree;
 use super::format;
 use super::layout;
@@ -87,6 +88,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
             ("\u{2190}/\u{2192}", "sort"),
             ("Enter", "details"),
             ("t", "tree"),
+            ("b", "boxes"),
             ("[ ]", "fold"),
             ("i", "per-core"),
             ("h", "heatmap"),
@@ -107,6 +109,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
         "\u{2190}/\u{2192}" => 4,
         "Enter" => 5,
         "t" => 6,
+        "b" => 6,
         "x" => 7,
         "X" => 8,
         "i" => 9,
@@ -115,7 +118,12 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
         "space" => 11,
         _ => 12,
     };
-    let shown = |k: &str| k != "[ ]" || state.tree;
+    let boxed = state.boxes_shown();
+    let shown = |k: &str| match k {
+        "[ ]" => state.tree && !boxed,
+        "j/k" | "\u{2190}/\u{2192}" | "Enter" | "x" | "X" | "i" => !boxed,
+        _ => true,
+    };
     let mut order: Vec<usize> = (0..hints.len()).filter(|i| shown(hints[*i].0)).collect();
     order.sort_by_key(|i| priority(hints[*i].0));
     let limit = r.cols.saturating_sub(4);
@@ -194,16 +202,18 @@ fn heat_row(s: &draw::Strip, y0: u32, ch: f32, rows: &std::ops::Range<u16>) -> u
     (((y0 + (s.y0 + s.y1) / 2) as f32 / ch) as u16).clamp(rows.start, rows.end.saturating_sub(1))
 }
 
-/// Every `stride`-th strip, with the smallest stride that gives each label its own text row.
+/// Labels by text row, each naming the core at the middle of its row. Labels placed by core would round to
+/// a row and could sit next to another core's strip.
 fn heat_labels(strips: &[draw::Strip], y0: u32, ch: f32, rows: &std::ops::Range<u16>) -> Vec<(usize, u16)> {
-    let mut stride = 1;
-    loop {
-        let picks: Vec<(usize, u16)> = strips.iter().step_by(stride).map(|s| (s.first, heat_row(s, y0, ch, rows))).collect();
-        if picks.windows(2).all(|w| w[0].1 < w[1].1) {
-            return picks;
-        }
-        stride *= 2;
+    let at = |row: u16| {
+        let mid = ((f32::from(row) + 0.5) * ch) as u32;
+        strips.iter().find(|s| (y0 + s.y0..y0 + s.y1).contains(&mid))
+    };
+    let thin = strips.iter().any(|s| ((s.y1 - s.y0) as f32) < ch);
+    if thin {
+        return rows.clone().step_by(2).filter_map(|row| at(row).map(|s| (s.first, row))).collect();
     }
+    strips.iter().map(|s| (s.first, heat_row(s, y0, ch, rows))).collect()
 }
 
 /// Per-core heatmap under the title row. False, drawing nothing, when the card is too small for it.
@@ -749,16 +759,24 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         return 0;
     }
     let t = cv.theme.clone();
-    let rows = state.rows(snap);
+    let boxed = state.boxes_shown() && boxes::fits(c);
+    let rows = if boxed { Vec::new() } else { state.rows(snap) };
+    let shown = if boxed { state.matching(snap).len() } else { rows.len() };
     let (dim, val) = (cv.style(t.dim), cv.bold(t.fg));
 
-    let count = if rows.len() == snap.processes.len() {
-        rows.len().to_string()
+    let count = if shown == snap.processes.len() {
+        shown.to_string()
     } else {
-        format!("{} of {}", rows.len(), snap.processes.len())
+        format!("{shown} of {}", snap.processes.len())
     };
-    let mode = if state.tree { "   tree" } else { "" };
-    let cpu_mode = match (state.sort == SortKey::Cpu, state.cpu_lazy) {
+    let mode = if boxed {
+        "   boxes"
+    } else if state.tree {
+        "   tree"
+    } else {
+        ""
+    };
+    let cpu_mode = match (state.sort == SortKey::Cpu && !boxed, state.cpu_lazy) {
         (false, _) => "",
         (true, true) => "   cpu lazy",
         (true, false) => "   cpu direct",
@@ -775,6 +793,11 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
             cv.put(col, c.row, "/ ", cv.style(t.dim));
             cv.put(col + 2, c.row, &tgk_tail(&shown, w), cv.bold(t.fg));
         }
+    }
+    if boxed {
+        let groups = boxes::group(&state.matching(snap));
+        boxes::draw(cv, Rect::new(c.col, c.row + 1, c.cols, c.rows - 1), groups, snap.memory.total);
+        return 0;
     }
     if c.rows < 2 {
         return 0;
@@ -915,6 +938,7 @@ pub fn help(cv: &mut Canvas, screen: Rect) {
         ("C", "CPU sort: lazy (smoothed) or direct"),
         ("Enter", "open or close process details"),
         ("t", "list or process tree"),
+        ("b", "memory boxes, one per program"),
         ("[ ]", "fold or unfold a tree branch"),
         ("i", "CPU per machine or per core"),
         ("h", "CPU card: graph or per-core heatmap"),
@@ -1027,6 +1051,24 @@ mod tests {
         }
         let p = donut_plan(card_content(100, 12), &busy(1023.0 * 1024.0)).expect("donuts");
         assert!(p.rates && tgk::TextLayer::width_of(&rates_text(&busy(1023.0 * 1024.0)[0])) < p.col_w);
+    }
+
+    #[test]
+    fn a_heat_label_names_the_core_drawn_on_its_row() {
+        for n in [1usize, 4, 8, 12, 16, 24, 32, 64, 128, 200] {
+            for body in 3u16..=30 {
+                let (ch, y0) = (20.0, 40);
+                let strips = draw::heat_strips(u32::from(body) * 20 - 6, n);
+                let labels = heat_labels(&strips, y0, ch, &(2..2 + body));
+                assert!(!labels.is_empty(), "{n} cores in {body} rows");
+                assert!(labels.windows(2).all(|w| w[0].1 < w[1].1), "{labels:?}");
+                for (core, row) in labels {
+                    let mid = u32::from(row) * 20 + 10 - y0;
+                    let s = strips.iter().find(|s| (s.y0..s.y1).contains(&mid)).expect("a strip on the row");
+                    assert!((s.first..s.end).contains(&core), "{n} cores in {body} rows: label {core}, strip {s:?}");
+                }
+            }
+        }
     }
 
     #[test]

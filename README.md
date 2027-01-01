@@ -55,6 +55,8 @@ Or build it from source:
 | Enter | Open the detail pane for the selected process. Enter on the same process closes it. Enter on another process shows that one. |
 | t | Switch between the list and the process tree |
 | [ ] | In the tree: fold or unfold the selected branch. `[` on a process with no children folds its parent. |
+| b | Switch between the list and the memory boxes: one box per program, sized by the memory of all its processes |
+| h | Switch the CPU card between the graph and a heatmap: one row per core, newest at the right |
 | i | Show process CPU as a share of the whole machine or of one core (can pass 100) |
 | / | Filter. Enter keeps the filter. Esc clears it. |
 | x | Send TERM to the selected process (asks first) |
@@ -67,6 +69,8 @@ Or build it from source:
 
 In the tree, each child sits under its parent and the siblings follow the active sort. A folded branch shows `+N`, the count of hidden processes. Its CPU and MEM are its own values. With a filter, the tree shows the matches and their parents (dimmed). Folds do not hide a match. The CPU column header reads CORE% in per-core mode. The CPU card does not change.
 
+In the boxes, programs too small to read share one "N more" box. Memory that processes share counts once for each process, so a program with many processes can look larger than it is. The boxes are view only: keys that act on a process do nothing there. `t` goes to the tree.
+
 The default sort is memory, largest first. The detail pane shows the name, PID, state, user, parent, run time, threads, CPU history, memory, disk rates and totals, working directory, and the full command. A dash means the system hides the value. The pane stays open with an "exited" label when the process ends.
 
 ## Flags
@@ -77,7 +81,9 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 | `--config <file>` | Read settings from this file. An error if the file is missing. |
 | `--demo` | Use fake data. |
 | `--tree` | Start in the process tree. |
+| `--boxes` | Start in the memory boxes. |
 | `--per-core` | Start with CPU as a share of one core. |
+| `--heatmap` | Start with the CPU card as a heatmap. |
 | `--snapshot <file.svg>` | Write one frame as an SVG file and exit. |
 | `--size <COLSxROWS>` | Frame size for `--snapshot`. Default 160x45. |
 | `--help` | Show help. |
@@ -91,7 +97,9 @@ otop reads `$XDG_CONFIG_HOME/otop/config.toml`. If `XDG_CONFIG_HOME` is not set,
     reverse = false    # true reverses the normal direction of that sort
     interval = 1000    # 250 to 5000, in milliseconds
     tree = false       # start in the process tree
+    boxes = false      # start in the memory boxes
     per_core = false   # show process CPU as a share of one core
+    heatmap = false    # show the CPU card as a heatmap
 
 Flags override the file. An unknown key or a bad value prints the file, the key and the reason, and otop exits with a non-zero code before it draws anything.
 
