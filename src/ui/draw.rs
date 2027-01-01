@@ -221,6 +221,36 @@ impl Canvas {
         }
     }
 
+    /// A donut gauge centred on (`cx`, `cy`) with outer radius `r` (pixels). The arc starts at 12 o'clock,
+    /// runs clockwise and covers `frac` (0..=1) of the ring; the rest shows `track`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ring(&mut self, cx: f32, cy: f32, r: f32, thick: f32, frac: f32, fill: Rgb, track: Rgb) {
+        if ![cx, cy, r, thick].iter().all(|v| v.is_finite()) || r <= 0.0 || thick <= 0.0 {
+            return;
+        }
+        let thick = thick.min(r);
+        let mid = r - thick / 2.0;
+        let mut stroke = Stroke { width: thick, line_cap: LineCap::Butt, ..Stroke::default() };
+        if let Some(path) = arc_path(cx, cy, mid, std::f32::consts::TAU) {
+            self.pm.stroke_path(&path, &paint(track, 1.0), &stroke, Transform::identity(), None);
+        }
+        // Like `bar`: a share that prints as 0% shows no arc, and one that prints as 100% closes the ring.
+        let frac = if frac.is_nan() { 0.0 } else { frac.clamp(0.0, 1.0) };
+        if frac < 0.005 {
+            return;
+        }
+        if frac > 0.995 {
+            if let Some(path) = arc_path(cx, cy, mid, std::f32::consts::TAU) {
+                self.pm.stroke_path(&path, &paint(fill, 1.0), &stroke, Transform::identity(), None);
+            }
+            return;
+        }
+        stroke.line_cap = LineCap::Round;
+        if let Some(path) = arc_path(cx, cy, mid, frac * std::f32::consts::TAU) {
+            self.pm.stroke_path(&path, &paint(fill, 1.0), &stroke, Transform::identity(), None);
+        }
+    }
+
     /// Draws a faint grid for the plot rectangle (pixels).
     pub fn grid(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let c = self.theme.grid;
@@ -406,6 +436,34 @@ impl Canvas {
     }
 }
 
+/// An arc of `sweep` radians, clockwise on screen from 12 o'clock. tiny-skia has no arc, so each piece of
+/// at most 90 degrees becomes one cubic curve.
+fn arc_path(cx: f32, cy: f32, r: f32, sweep: f32) -> Option<Path> {
+    let start = -std::f32::consts::FRAC_PI_2;
+    let pieces = (sweep / std::f32::consts::FRAC_PI_2 - 1e-4).ceil().max(1.0) as u32;
+    let step = sweep / pieces as f32;
+    // Control-point distance that makes a cubic follow a circle over `step` radians.
+    let k = 4.0 / 3.0 * (step / 4.0).tan();
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + r * start.cos(), cy + r * start.sin());
+    for i in 0..pieces {
+        let (a0, a1) = (start + step * i as f32, start + step * (i + 1) as f32);
+        let (s0, c0, s1, c1) = (a0.sin(), a0.cos(), a1.sin(), a1.cos());
+        pb.cubic_to(
+            cx + r * (c0 - k * s0),
+            cy + r * (s0 + k * c0),
+            cx + r * (c1 + k * s1),
+            cy + r * (s1 - k * c1),
+            cx + r * c1,
+            cy + r * s1,
+        );
+    }
+    if sweep >= std::f32::consts::TAU - 1e-4 {
+        pb.close();
+    }
+    pb.finish()
+}
+
 /// Cut text to at most `max` columns without an ellipsis.
 pub fn cut_to(text: &str, max: u16) -> String {
     let mut used = 0u16;
@@ -468,5 +526,67 @@ mod tests {
         cv.graph(0.0, 0.0, 50.0, 40.0, &[0.5], t.cpu, Grow::Up);
         cv.graph(0.0, 0.0, 50.0, 40.0, &[f32::NAN, 2.0, -1.0], t.cpu, Grow::Down);
         cv.graph(0.0, 0.0, 1.0, 1.0, &[0.5, 0.2], t.cpu, Grow::Up);
+    }
+
+    fn px(cv: &Canvas, x: u32, y: u32) -> Rgb {
+        let p = cv.pm.pixel(x, y).expect("pixel");
+        Rgb(p.red(), p.green(), p.blue())
+    }
+
+    fn ring_canvas(frac: f32) -> (Canvas, Theme) {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(20, 10, (10, 20), &t);
+        cv.ring(100.0, 100.0, 80.0, 16.0, frac, t.cpu, t.track);
+        (cv, t)
+    }
+
+    #[test]
+    fn ring_zero_draws_track_only() {
+        let (cv, t) = ring_canvas(0.0);
+        for (x, y) in [(172, 100), (28, 100), (100, 28), (100, 172)] {
+            assert_eq!(px(&cv, x, y), t.track, "{x},{y}");
+        }
+        assert_eq!(px(&cv, 100, 100), t.bg, "hole stays empty");
+    }
+
+    #[test]
+    fn ring_half_fills_right_and_not_left() {
+        let (cv, t) = ring_canvas(0.5);
+        assert_eq!(px(&cv, 172, 100), t.cpu);
+        assert_eq!(px(&cv, 28, 100), t.track);
+        assert_eq!(px(&cv, 100, 172 - 8), t.cpu, "ends at 6 o'clock");
+    }
+
+    #[test]
+    fn ring_full_is_closed() {
+        let (cv, t) = ring_canvas(1.0);
+        for (x, y) in [(172, 100), (28, 100), (100, 28), (100, 172)] {
+            assert_eq!(px(&cv, x, y), t.cpu, "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn ring_quarter_runs_clockwise_from_the_top() {
+        let (cv, t) = ring_canvas(0.25);
+        assert_eq!(px(&cv, 172, 100), t.cpu);
+        assert_eq!(px(&cv, 28, 100), t.track);
+        assert_eq!(px(&cv, 100, 172), t.track);
+    }
+
+    #[test]
+    fn ring_handles_degenerate_input() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(10, 5, (10, 20), &t);
+        cv.ring(50.0, 50.0, 30.0, 6.0, f32::NAN, t.cpu, t.track);
+        assert_eq!(px(&cv, 50 + 27, 50), t.track);
+        cv.ring(50.0, 50.0, 30.0, 6.0, -3.0, t.cpu, t.track);
+        cv.ring(50.0, 50.0, 30.0, 6.0, 9.0, t.cpu, t.track);
+        cv.ring(50.0, 50.0, 30.0, 6.0, f32::INFINITY, t.cpu, t.track);
+        cv.ring(f32::NAN, 50.0, 30.0, 6.0, 0.5, t.cpu, t.track);
+        cv.ring(50.0, 50.0, 0.0, 6.0, 0.5, t.cpu, t.track);
+        cv.ring(50.0, 50.0, -4.0, 6.0, 0.5, t.cpu, t.track);
+        cv.ring(50.0, 50.0, 30.0, 0.0, 0.5, t.cpu, t.track);
+        cv.ring(50.0, 50.0, 30.0, 90.0, 0.5, t.cpu, t.track);
+        cv.ring(-500.0, 1e9, 30.0, 6.0, 0.5, t.cpu, t.track);
     }
 }

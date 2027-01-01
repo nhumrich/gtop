@@ -432,6 +432,12 @@ pub fn disks(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
     let t = cv.theme.clone();
     cv.put(c.col, c.row, "Disks", cv.bold(t.fg));
     let list = &snap.disks;
+    if let Some(plan) = donut_plan(c, list) {
+        for (i, d) in list.iter().enumerate() {
+            disk_donut(cv, c, &plan, i, d);
+        }
+        return;
+    }
     let rows = c.rows - 1;
     let two_row = usize::from(rows) >= list.len() * 2;
     let per = if two_row { 2 } else { 1 };
@@ -452,6 +458,120 @@ pub fn disks(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
     if hidden > 0 {
         let row = c.row + 1 + (shown * per) as u16;
         cv.put(c.col, row, &format!("+{hidden} more"), cv.style(t.dim));
+    }
+}
+
+/// A donut needs a column of this many cells; fewer cells leave no room for the mount text.
+const DONUT_COL_MIN: u16 = 11;
+/// Fewest text rows for the ring.
+const DONUT_RING_MIN: u16 = 4;
+/// Card text width from which the bar layout shows read/write rates.
+const RATES_MIN_COLS: u16 = 49;
+/// Fits the widest rates text. A fixed width keeps the rings still while the rates change.
+const DONUT_RATES_COL_MIN: u16 = 26;
+const STROKE: f32 = 0.23;
+
+/// How the disks share the card as donuts.
+#[derive(Debug, PartialEq)]
+struct DonutPlan {
+    col_w: u16,
+    /// Left gap that centres the columns.
+    left: u16,
+    /// Rows for the ring; the ring shrinks to fit narrow columns.
+    ring_rows: u16,
+    rates: bool,
+    /// All disks show their total, or none do.
+    totals: bool,
+}
+
+struct Ring {
+    cx: f32,
+    cy: f32,
+    r: f32,
+    /// First row below the ring.
+    mount_row: u16,
+    text_row: u16,
+}
+
+fn rates_text(d: &Disk) -> String {
+    format!("R {}  W {}", format::rate(d.read), format::rate(d.write))
+}
+
+fn size_text(d: &Disk) -> String {
+    format!("{} / {}", format::bytes(d.used), format::bytes(d.total))
+}
+
+/// Donuts when the disks fit side by side with a ring of at least 4 rows. A card with room
+/// for rates but no spare row keeps the bars, which show them.
+fn donut_plan(c: Rect, list: &[Disk]) -> Option<DonutPlan> {
+    let n = u16::try_from(list.len()).ok().filter(|n| *n > 0)?;
+    let col_w = c.cols / n;
+    if col_w < DONUT_COL_MIN {
+        return None;
+    }
+    let bars_show_rates = c.cols >= RATES_MIN_COLS;
+    let spare_row = c.rows >= 1 + 2 + 1 + DONUT_RING_MIN;
+    let rates = col_w >= DONUT_RATES_COL_MIN && (spare_row || bars_show_rates);
+    let ring_rows = c.rows.saturating_sub(1 + 2 + u16::from(rates));
+    if ring_rows < DONUT_RING_MIN {
+        return None;
+    }
+    let totals = list.iter().all(|d| tgk::TextLayer::width_of(&size_text(d)) + 1 < col_w);
+    Some(DonutPlan { col_w, left: (c.cols - col_w * n) / 2, ring_rows, rates, totals })
+}
+
+impl DonutPlan {
+    fn rows_for(&self, cv: &Canvas) -> u16 {
+        let by_width = (f32::from(self.col_w - 1) * cv.cw / cv.ch) as u16;
+        self.ring_rows.min(by_width).max(3)
+    }
+
+    /// The ring follows the percent text, which sits on whole cells: its centre is the text centre.
+    #[cfg(test)]
+    fn ring_at(&self, cv: &Canvas, c: Rect, i: usize, text_w: u16) -> (f32, f32, f32) {
+        let g = self.geometry(cv, c, i, text_w);
+        (g.cx, g.cy, g.r)
+    }
+
+    fn geometry(&self, cv: &Canvas, c: Rect, i: usize, text_w: u16) -> Ring {
+        let ring_rows = self.rows_for(cv);
+        let used = ring_rows + 2 + u16::from(self.rates);
+        let top = c.row + 1 + (c.rows - 1).saturating_sub(used) / 2;
+        let k = (ring_rows - 1) / 2;
+        let text_row = top + k;
+        let col0 = c.col + self.left + self.col_w * i as u16;
+        let text_col = col0 + (self.col_w - text_w.min(self.col_w)) / 2;
+        let cx = (f32::from(text_col) + f32::from(text_w) / 2.0) * cv.cw;
+        let cy = (f32::from(text_row) + 0.5) * cv.ch;
+        let up = (f32::from(k) + 0.5) * cv.ch;
+        let down = (f32::from(ring_rows - k) - 0.5) * cv.ch;
+        let side = (f32::from(col0) + 0.5) * cv.cw;
+        let side_end = (f32::from(col0 + self.col_w) - 0.5) * cv.cw;
+        let r = up.min(down).min(cx - side).min(side_end - cx) - cv.s;
+        Ring { cx, cy, r, mount_row: top + ring_rows, text_row }
+    }
+}
+
+fn disk_donut(cv: &mut Canvas, c: Rect, plan: &DonutPlan, i: usize, d: &Disk) {
+    let t = cv.theme.clone();
+    let pct = disk_pct(d);
+    let pct_txt = format::percent(pct);
+    let pct_w = tgk::TextLayer::width_of(&pct_txt);
+    let g = plan.geometry(cv, c, i, pct_w);
+    let col0 = c.col + plan.left + plan.col_w * i as u16;
+    let centred = |cv: &mut Canvas, row: u16, text: &str, style: Style| {
+        let fitted = tgk::TextLayer::truncate(&format::clean(text), plan.col_w - 2);
+        let w = tgk::TextLayer::width_of(&fitted);
+        cv.put(col0 + (plan.col_w - w) / 2, row, &fitted, style);
+    };
+    let level = t.level(pct, t.disk);
+    cv.ring(g.cx, g.cy, g.r, g.r * STROKE, pct / 100.0, level, t.track);
+    cv.put(((g.cx / cv.cw) - f32::from(pct_w) / 2.0).round() as u16, g.text_row, &pct_txt, cv.bold(level));
+    centred(cv, g.mount_row, &d.mount, cv.style(t.fg));
+    let used = if plan.totals { size_text(d) } else { format::bytes(d.used) };
+    centred(cv, g.mount_row + 1, &used, cv.style(t.dim));
+    if plan.rates {
+        centred(cv, g.mount_row + 2, &rates_text(d), cv.style(t.dim));
     }
 }
 
@@ -786,4 +906,102 @@ fn overlay(cv: &mut Canvas, r: Rect) -> Rect {
     let line = cv.s.max(1.0);
     cv.fill_rrect(x + inset + line, y + inset + line, w - (inset + line) * 2.0, h - (inset + line) * 2.0, 7.0 * cv.s, fill, 1.0);
     r.inset(2.min(r.cols / 2), u16::from(r.rows >= 4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{demo, theme::Theme};
+
+    fn disks_of(n: usize) -> Vec<Disk> {
+        demo::snapshot().disks.into_iter().cycle().take(n).collect()
+    }
+
+    fn card_content(cols: u16, rows: u16) -> Rect {
+        content(Rect::new(0, 0, cols, rows))
+    }
+
+    #[test]
+    fn donuts_need_room_and_columns() {
+        // Narrow card: 1 disk of 13 cols.
+        assert!(donut_plan(card_content(17, 10), &disks_of(1)).is_some());
+        assert!(donut_plan(card_content(30, 9), &disks_of(1)).is_some());
+        assert!(donut_plan(card_content(30, 8), &disks_of(1)).is_none(), "under 7 content rows");
+        assert!(donut_plan(card_content(10, 12), &disks_of(1)).is_none(), "column under 11 cells");
+        assert!(donut_plan(card_content(0, 0), &disks_of(1)).is_none());
+        assert!(donut_plan(card_content(40, 12), &[]).is_none());
+    }
+
+    #[test]
+    fn more_disks_than_columns_use_bars() {
+        let c = card_content(40, 12);
+        assert!(donut_plan(c, &disks_of(3)).is_some());
+        assert!(donut_plan(c, &disks_of(4)).is_none());
+        assert!(donut_plan(card_content(48, 12), &disks_of(4)).is_some());
+    }
+
+    #[test]
+    fn wide_cards_keep_rates_or_bars() {
+        let wide = card_content(53, 9);
+        assert!(wide.cols >= 49);
+        assert!(donut_plan(wide, &disks_of(1)).is_none(), "no spare row for rates");
+        let p = donut_plan(card_content(53, 10), &disks_of(1)).expect("donut with rates");
+        assert!(p.rates);
+        assert!(p.ring_rows >= 4);
+        let p = donut_plan(card_content(40, 9), &disks_of(1)).expect("narrow card");
+        assert!(!p.rates);
+    }
+
+    #[test]
+    fn donut_layout_ignores_live_rates() {
+        let busy = |rate: f64| disks_of(3).into_iter().map(|d| Disk { read: rate, write: rate, ..d }).collect::<Vec<_>>();
+        for cols in 30..=140u16 {
+            let c = card_content(cols, 12);
+            assert_eq!(donut_plan(c, &busy(0.0)), donut_plan(c, &busy(1023.0 * 1024.0)), "{cols} columns");
+        }
+        let p = donut_plan(card_content(100, 12), &busy(1023.0 * 1024.0)).expect("donuts");
+        assert!(p.rates && tgk::TextLayer::width_of(&rates_text(&busy(1023.0 * 1024.0)[0])) < p.col_w);
+    }
+
+    #[test]
+    fn disk_text_stays_inside_the_card() {
+        let theme = Theme::new(None, None);
+        let snap = demo::snapshot();
+        for n in [1, 2, 3, 6] {
+            let snap = Snapshot { disks: disks_of(n), ..snap.clone() };
+            for cols in 0..=120u16 {
+                for rows in 0..=16u16 {
+                    let mut cv = Canvas::new(cols + 4, rows + 2, (10, 20), &theme);
+                    let card = Rect::new(2, 1, cols, rows);
+                    disks(&mut cv, card, &snap);
+                    for r in &cv.runs {
+                        let run = Rect::new(r.col, r.row, r.width(), 1);
+                        assert!(run.col >= card.col && run.right() <= card.right() && run.row >= card.row && run.bottom() <= card.bottom(), "{n} disks {cols}x{rows}: {r:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn donut_ring_sits_on_the_percent_text_and_clear_of_other_rows() {
+        let theme = Theme::new(None, None);
+        let snap = Snapshot { disks: disks_of(2), ..demo::snapshot() };
+        let mut cv = Canvas::new(60, 14, (10, 20), &theme);
+        let card = Rect::new(0, 0, 60, 14);
+        disks(&mut cv, card, &snap);
+        let pcts: Vec<_> = cv.runs.iter().filter(|r| r.text.ends_with('%')).collect();
+        assert_eq!(pcts.len(), 2);
+        let c = content(card);
+        let plan = donut_plan(c, &snap.disks).expect("donut");
+        for r in pcts {
+            let want_x = (f32::from(r.col) + f32::from(r.width()) / 2.0) * 10.0;
+            let (cx, cy, rad) = plan.ring_at(&cv, c, if r.col < 30 { 0 } else { 1 }, r.width());
+            assert!((cx - want_x).abs() < 0.01);
+            assert!((cy - (f32::from(r.row) + 0.5) * 20.0).abs() < 0.01);
+            let mounts = cv.runs.iter().filter(|m| m.row > r.row && !m.text.ends_with('%')).map(|m| m.row).min().expect("mount row");
+            assert!(cy + rad <= f32::from(mounts) * 20.0, "ring reaches the mount row");
+            assert!(cy - rad >= f32::from(c.row + 1) * 20.0, "ring reaches the title row");
+        }
+    }
 }

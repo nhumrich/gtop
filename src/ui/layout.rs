@@ -41,6 +41,11 @@ struct Want {
     ideal: u16,
 }
 
+/// Up to three disks get a donut with a rates row (10 rows); more disks stay on bars.
+fn disk_ideal(disks: u16) -> u16 {
+    if disks <= 3 { 10 } else { 3 + disks * 2 }
+}
+
 fn wants(snap: &Snapshot, width: u16) -> Vec<Want> {
     let inner = width.saturating_sub(4);
     let cores = core_rows(inner, snap.cpu.cores.len());
@@ -55,7 +60,7 @@ fn wants(snap: &Snapshot, width: u16) -> Vec<Want> {
     }
     v.push(Want { kind: Kind::Net, min: 6, ideal: 11 });
     if !snap.disks.is_empty() {
-        v.push(Want { kind: Kind::Disk, min: 5, ideal: (3 + disks * 2).max(5) });
+        v.push(Want { kind: Kind::Disk, min: 5, ideal: disk_ideal(disks) });
     }
     v
 }
@@ -246,6 +251,16 @@ mod tests {
                 assert!(c >= 1);
                 assert!(usize::from(core_rows(w, n)) * c >= n);
             }
+        }
+    }
+
+    #[test]
+    fn up_to_three_disks_get_room_for_donuts() {
+        let mut snap = demo::snapshot();
+        for n in 1..=3 {
+            snap.disks.truncate(n);
+            let w = wants(&snap, 100);
+            assert_eq!(want(&w, Kind::Disk).map(|w| w.ideal), Some(10), "{n} disks");
         }
     }
 }
