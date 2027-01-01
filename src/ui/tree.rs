@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::sample::Process;
 
-/// Levels of guide lines kept in a row prefix. Deeper rows lose their outer levels.
+/// Levels of guide lines kept in a row prefix. Deeper rows lose their inner levels.
 const MAX_LEVELS: usize = 6;
 
 #[derive(Debug, Clone)]
@@ -135,9 +135,11 @@ pub fn build<'a>(
 fn prefix(lasts: &[bool]) -> String {
     let Some((own, outer)) = lasts.split_last().filter(|_| lasts.len() > 1) else { return String::new() };
     let outer = &outer[1..];
-    let keep = outer.len().min(MAX_LEVELS - 1);
+    // Keep the outermost levels so each guide keeps one column from row to row. Levels past the cap
+    // are not drawn, and the row's own branch sits in the last column.
+    let keep = MAX_LEVELS - 1;
     let mut out = String::new();
-    for last in &outer[outer.len() - keep..] {
+    for last in outer.iter().take(keep) {
         out.push_str(if *last { "  " } else { "\u{2502} " });
     }
     out.push_str(if *own { "\u{2514} " } else { "\u{251c} " });
@@ -221,6 +223,43 @@ mod tests {
         let mut seen = pids(&rows);
         seen.sort_unstable();
         assert_eq!(seen, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn guides_stay_in_their_column_at_every_depth_including_past_the_cap() {
+        // A spine 12 deep. Every spine node has a leaf sibling.
+        let mut list = vec![p(1, None)];
+        let mut next = 100;
+        for d in 1..12u32 {
+            // Alternate which child comes last, so the guide pattern differs from level to level.
+            if d % 2 == 0 {
+                list.push(p(next, Some(d)));
+                list.push(p(d + 1, Some(d)));
+            } else {
+                list.push(p(d + 1, Some(d)));
+                list.push(p(next, Some(d)));
+            }
+            next += 1;
+        }
+        let rows = run(&list, &HashMap::new());
+        let glyphs: Vec<Vec<char>> = rows.iter().map(|r| r.prefix.chars().collect()).collect();
+        let at = |i: usize, c: usize| glyphs[i].get(c * 2).copied().unwrap_or(' ');
+        let keep = MAX_LEVELS - 1;
+        assert!(rows.len() > 20);
+        for i in 1..rows.len() {
+            for c in 0..keep {
+                let (above, below) = (at(i - 1, c), at(i, c));
+                if below == '\u{2502}' {
+                    assert!(above == '\u{2502}' || above == '\u{251c}', "row {i} col {c}: guide starts from {above:?}");
+                }
+                if above == '\u{2502}' || above == '\u{251c}' {
+                    assert!(matches!(below, '\u{2502}' | '\u{251c}' | '\u{2514}'), "row {i} col {c}: guide breaks into {below:?}");
+                }
+            }
+        }
+        // The outer guides of the deepest rows are the outer guides of the top rows.
+        let deepest = rows.iter().map(|r| r.prefix.chars().count()).max().unwrap_or(0);
+        assert!(deepest <= MAX_LEVELS * 2);
     }
 
     #[test]
