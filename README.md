@@ -4,6 +4,16 @@ gtop is a system monitor for the terminal. It shows CPU, memory, GPU, network, d
 
 gtop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result looks like a small desktop app inside the terminal.
 
+![gtop with the process list](assets/list.png)
+
+The detail pane shows more about one process:
+
+![gtop with the detail pane open](assets/details.png)
+
+The tree shows which process started which:
+
+![gtop with the process tree](assets/tree.png)
+
 ## Requirements
 
 - A terminal that supports the Kitty graphics protocol, for example Ghostty or kitty.
