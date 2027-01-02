@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use sysinfo::{
-    CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, Pid, ProcessRefreshKind,
+    CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind,
     ProcessesToUpdate, System, UpdateKind, Users,
 };
 
+use crate::history::{self, Machine};
 use crate::sample::{Details, Disk, Gpu, Process, Snapshot};
 
 const PCI_IDS: &str = "/usr/share/hwdata/pci.ids";
@@ -20,7 +21,6 @@ pub struct Collector {
     sys: Option<System>,
     // Process refresh dominates the cost, so each shard owns a slice of the pids and runs on its own thread.
     shards: Vec<System>,
-    networks: Option<Networks>,
     disks: Option<Disks>,
     users: HashMap<u32, String>,
     snap: Snapshot,
@@ -32,6 +32,11 @@ pub struct Collector {
     gpu_sources: Vec<GpuSource>,
     cpu_temp_path: Option<PathBuf>,
     detail_prev: Option<DetailPrev>,
+    /// False in the recorder, which reads only what it writes to its file.
+    full: bool,
+    /// The newest sample spans too short a time to stay in a history.
+    provisional: bool,
+    boot: u64,
 }
 
 /// The io counters of the last detail read, for rates.
@@ -64,25 +69,32 @@ fn disk_refresh_kind() -> DiskRefreshKind {
 
 impl Collector {
     pub fn new() -> Self {
+        Self::build(true)
+    }
+
+    /// Reads CPU, memory, GPU use and network rates only. Use `sample_resources`, not `sample`.
+    pub fn resources_only() -> Self {
+        Self::build(false)
+    }
+
+    fn build(full: bool) -> Self {
         let sys = System::new().ok().map(|mut sys| {
             sys.refresh_cpu_specifics(CpuRefreshKind::everything());
             sys.refresh_memory_specifics(MemoryRefreshKind::everything());
             sys
         });
         let shard_count = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
-        let shards: Vec<System> = (0..shard_count)
+        let shards: Vec<System> = (0..if full { shard_count } else { 0 })
             .filter_map(|_| System::new().ok())
             .collect();
-        let networks = Networks::new().ok().map(|mut networks| {
-            networks.refresh(true);
-            networks
-        });
-        let disks = Disks::new().ok().map(|mut disks| {
+        let disks = full.then(|| Disks::new().ok()).flatten().map(|mut disks| {
             disks.refresh_specifics(true, disk_refresh_kind());
             disks
         });
 
-        let users = Users::new_with_refreshed_list()
+        let users = full
+            .then(|| Users::new_with_refreshed_list().ok())
+            .flatten()
             .map(|list| {
                 list.iter()
                     .map(|user| (**user.id(), user.name().to_owned()))
@@ -100,12 +112,12 @@ impl Collector {
             .map(|cpu| cpu.brand().trim().to_owned())
             .unwrap_or_default();
 
-        let gpu_sources = gpu_discover(Path::new("/sys/class/drm"), &mut snap);
+        let pci_ids = if full { fs::read_to_string(PCI_IDS).unwrap_or_default() } else { String::new() };
+        let gpu_sources = gpu_discover(Path::new("/sys/class/drm"), &pci_ids, &mut snap);
 
         let mut collector = Self {
             sys,
             shards,
-            networks,
             disks,
             users,
             snap,
@@ -117,35 +129,90 @@ impl Collector {
             gpu_sources,
             cpu_temp_path: cpu_temp_discover(Path::new("/sys/class/hwmon")),
             detail_prev: None,
+            full,
+            provisional: false,
+            boot: history::hash(&fs::read("/proc/sys/kernel/random/boot_id").unwrap_or_default()),
         };
-        collector.net_prev = collector.net_totals();
+        collector.net_prev = net_totals();
         collector.disk_prev = collector.disk_totals();
-        collector.refresh_shards();
+        if full {
+            collector.refresh_shards();
+        }
         collector
     }
 
-    pub fn sample(&mut self) -> &Snapshot {
-        let now = Instant::now();
-        let secs = now.duration_since(self.last).as_secs_f64().max(1e-3);
-        self.last = now;
+    /// What the recorded values depend on. Needs one sample first, for the core count.
+    pub fn machine(&self) -> Machine {
+        let mut cards = Vec::new();
+        for source in &self.gpu_sources {
+            // The resolved path holds the PCI address, and the card number can change.
+            let path = fs::canonicalize(&source.device).unwrap_or_else(|_| source.device.clone());
+            cards.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            cards.push(0);
+        }
+        Machine {
+            boot: self.boot,
+            cores: self.snap.cpu.core_history.len() as u32,
+            gpus: self.gpu_sources.len() as u32,
+            cards: history::hash(&cards),
+        }
+    }
 
-        self.sample_host_cpu_memory();
-        self.sample_gpus();
-        self.sample_network(secs);
+    /// Puts recorded rows before the first sample. The first sample spans only a few milliseconds, so
+    /// its CPU use is not real. The next sample replaces it, or a false dip would follow the history.
+    pub fn insert_history(&mut self, rows: &[Vec<f32>]) -> &Snapshot {
+        if !rows.is_empty() {
+            self.snap.insert_history(rows);
+            self.provisional = true;
+        }
+        &self.snap
+    }
+
+    pub fn sample(&mut self) -> &Snapshot {
+        let secs = self.sample_recorded();
         self.sample_disks(secs);
         self.sample_processes();
         &self.snap
     }
 
+    /// One sample of the recorded series, in the order of `Snapshot::readings`.
+    pub fn sample_resources(&mut self) -> Vec<f32> {
+        self.sample_recorded();
+        self.snap.readings()
+    }
+
+    /// Returns the seconds since the last sample.
+    fn sample_recorded(&mut self) -> f64 {
+        let now = Instant::now();
+        let secs = now.duration_since(self.last).as_secs_f64().max(1e-3);
+        self.last = now;
+        if std::mem::take(&mut self.provisional) {
+            self.snap.drop_newest();
+        }
+        self.sample_host_cpu_memory();
+        self.sample_gpus();
+        self.sample_network(secs);
+        secs
+    }
+
     fn sample_host_cpu_memory(&mut self) {
         let snap = &mut self.snap;
-        snap.host.uptime_secs = System::uptime().unwrap_or(snap.host.uptime_secs);
-        if let Ok(load) = System::load_average() {
-            snap.host.load = [load.one, load.five, load.fifteen];
+        if self.full {
+            snap.host.uptime_secs = System::uptime().unwrap_or(snap.host.uptime_secs);
+            if let Ok(load) = System::load_average() {
+                snap.host.load = [load.one, load.five, load.fifteen];
+            }
+            snap.cpu.temperature_c = self
+                .cpu_temp_path
+                .as_deref()
+                .and_then(read_trimmed)
+                .and_then(|text| millidegrees_to_celsius(&text));
+            snap.memory.cached = read_cached_memory();
         }
 
         if let Some(sys) = self.sys.as_mut() {
-            sys.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage().with_frequency());
+            let kind = CpuRefreshKind::nothing().with_usage();
+            sys.refresh_cpu_specifics(if self.full { kind.with_frequency() } else { kind });
             sys.refresh_memory_specifics(MemoryRefreshKind::everything());
             let cpus = sys.cpus();
             snap.cpu
@@ -164,19 +231,20 @@ impl Collector {
             snap.memory.swap_total = sys.total_swap();
             snap.memory.swap_used = sys.used_swap();
         }
-        snap.cpu.temperature_c = self
-            .cpu_temp_path
-            .as_deref()
-            .and_then(read_trimmed)
-            .and_then(|text| millidegrees_to_celsius(&text));
-
         let memory = &mut snap.memory;
-        memory.cached = read_cached_memory();
         memory.usage.push(percent(memory.used, memory.total));
     }
 
     fn sample_gpus(&mut self) {
         for (source, gpu) in self.gpu_sources.iter_mut().zip(self.snap.gpus.iter_mut()) {
+            if !self.full {
+                // A read can wake a sleeping card, and a background program must not do that.
+                let status = read_trimmed(&source.device.join("power/runtime_status"));
+                let asleep = status.as_deref() == Some("suspended");
+                let busy = if asleep { None } else { read_u64(&source.device.join("gpu_busy_percent")) };
+                gpu.usage.push(busy.map_or(0.0, |value| value.min(100) as f32));
+                continue;
+            }
             if source.hwmon_temp.is_none() || source.hwmon_power.is_none() {
                 let (temp, power) = hwmon_paths(&source.device);
                 source.hwmon_temp = source.hwmon_temp.take().or(temp);
@@ -204,24 +272,8 @@ impl Collector {
         }
     }
 
-    fn net_totals(&mut self) -> HashMap<String, (u64, u64)> {
-        let Some(networks) = self.networks.as_mut() else {
-            return HashMap::new();
-        };
-        networks.refresh(true);
-        networks
-            .iter()
-            .map(|(name, data)| {
-                (
-                    name.to_string_lossy().into_owned(),
-                    (data.total_received(), data.total_transmitted()),
-                )
-            })
-            .collect()
-    }
-
     fn sample_network(&mut self, secs: f64) {
-        let totals = self.net_totals();
+        let totals = net_totals();
         let mut names: Vec<&String> = totals.keys().collect();
         names.sort();
         let flags: Vec<(&str, bool)> = names
@@ -645,6 +697,27 @@ fn read_cached_memory() -> u64 {
         .unwrap_or(0)
 }
 
+/// Received and sent bytes of each interface, from `/proc/net/dev`.
+fn parse_net_dev(text: &str) -> HashMap<String, (u64, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            // An alias such as `eth0:1` holds a colon too.
+            let (name, counters) = line.rsplit_once(':')?;
+            let mut fields = counters.split_whitespace().map(str::parse::<u64>);
+            let received = fields.next()?.ok()?;
+            let sent = fields.nth(7)?.ok()?;
+            Some((name.trim().to_owned(), (received, sent)))
+        })
+        .collect()
+}
+
+/// One read for all interfaces. sysinfo opens ten files for each one, which was most of the recorder's CPU time.
+fn net_totals() -> HashMap<String, (u64, u64)> {
+    fs::read("/proc/net/dev")
+        .map(|bytes| parse_net_dev(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default()
+}
+
 fn is_virtual_iface(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "lo",
@@ -866,12 +939,10 @@ fn hwmon_paths(device: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 /// Finds AMD cards, fills `snap.gpus` ordered by VRAM descending and returns matching sources.
-fn gpu_discover(drm_root: &Path, snap: &mut Snapshot) -> Vec<GpuSource> {
+fn gpu_discover(drm_root: &Path, pci_ids: &str, snap: &mut Snapshot) -> Vec<GpuSource> {
     let Ok(entries) = fs::read_dir(drm_root) else {
         return Vec::new();
     };
-    let pci_ids = fs::read_to_string(PCI_IDS).unwrap_or_default();
-
     let mut found: Vec<(u64, GpuSource, Gpu)> = Vec::new();
     for entry in entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -893,7 +964,7 @@ fn gpu_discover(drm_root: &Path, snap: &mut Snapshot) -> Vec<GpuSource> {
         let vram = read_u64(&device.join("mem_info_vram_total")).unwrap_or(0);
         let name = read_trimmed(&device.join("device"))
             .and_then(|text| parse_hex_id(&text))
-            .and_then(|id| parse_pci_name(&pci_ids, vendor, id))
+            .and_then(|id| parse_pci_name(pci_ids, vendor, id))
             .unwrap_or_else(|| "AMD GPU".to_owned());
         let (hwmon_temp, hwmon_power) = hwmon_paths(&device);
         found.push((
@@ -975,6 +1046,32 @@ mod tests {
         let text = "MemTotal:       100 kB\nCached:        2000 kB\nSwapCached:     999 kB\nSReclaimable:   500 kB\n";
         assert_eq!(parse_meminfo_cached(text), 2500 * 1024);
         assert_eq!(parse_meminfo_cached(""), 0);
+    }
+
+    #[test]
+    fn net_dev_gives_received_and_sent_bytes() {
+        let text = "Inter-|   Receive                                                |  Transmit\n \
+             face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    \
+             lo:     100       2    0    0    0     0          0         0      200       2    0    0    0     0       0          0\n\
+            enp5s0:18446744073709551615 9 1 2 3 4 5 6 777 8 0 0 0 0 0 0\n\
+            eth0:1: 5 0 0 0 0 0 0 0 6 0 0 0 0 0 0 0\nbad: 1 2\n";
+        let got = parse_net_dev(text);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got["lo"], (100, 200));
+        assert_eq!(got["enp5s0"], (u64::MAX, 777));
+        assert_eq!(got["eth0:1"], (5, 6));
+    }
+
+    #[test]
+    fn net_totals_know_the_interfaces_of_this_machine() {
+        let live = net_totals();
+        for entry in fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // `bonding_masters` is a file, not an interface.
+            if entry.path().join("statistics").exists() {
+                assert!(live.contains_key(&name), "{name} is missing");
+            }
+        }
     }
 
     #[test]
@@ -1157,6 +1254,39 @@ mod tests {
                 .any(|p| p.pid == std::process::id() && !p.user.is_empty())
         );
         assert!(snap.disks.iter().all(|d| d.used <= d.total));
+    }
+
+    #[test]
+    fn the_recorder_reads_resources_but_no_processes_or_disks() {
+        let mut full = Collector::new();
+        full.sample();
+        let mut light = Collector::resources_only();
+        light.sample_resources();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let values = light.sample_resources();
+        assert_eq!(light.machine(), full.machine(), "otop must accept the file of its own recorder");
+        assert_eq!(values.len(), light.machine().values());
+        assert!(values.iter().all(|v| v.is_finite()));
+        assert!(light.snap.memory.usage.last() > 0.0);
+        assert!(light.snap.processes.is_empty() && light.snap.disks.is_empty());
+    }
+
+    #[test]
+    fn a_live_sample_replaces_the_provisional_one_after_recorded_history() {
+        let mut c = Collector::new();
+        c.sample();
+        let width = c.machine().values();
+        c.insert_history(&[vec![33.0; width], vec![44.0; width]]);
+        assert_eq!(c.snap.cpu.usage.values().len(), 3);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let usage: Vec<f32> = c.sample().cpu.usage.values().collect();
+        assert_eq!((usage.len(), usage[0], usage[1]), (3, 33.0, 44.0));
+        assert_eq!(c.sample().cpu.usage.values().len(), 4);
+
+        let mut plain = Collector::new();
+        plain.sample();
+        plain.insert_history(&[]);
+        assert_eq!(plain.sample().cpu.usage.values().len(), 2, "no history changes nothing");
     }
 
     #[test]

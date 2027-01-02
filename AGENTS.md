@@ -27,6 +27,7 @@ Data moves one way: `Source` (live `collect::Collector` or fake `ui::demo::Demo`
 
 - `main.rs` is the only file that talks to the terminal; `ui/` uses `tgk` only to measure text. It changes tgk events to `state::Input`, runs the returned `state::Action` (quit, kill), and owns the timer.
 - `collect.rs` does all reads of `/proc`, `/sys` and `sysinfo`. Process refresh is split over threads because it is the slowest part. A missing source must not stop the others.
+- `history.rs` is `otop --record`: it writes a ring of samples to `$XDG_RUNTIME_DIR/otop/history`, and the live source loads it before the first frame. Treat the file as untrusted input. If you change what a slot holds, raise `VERSION`. A missing sample is NaN, and graphs leave it empty.
 - `sample.rs` is plain data with no I/O, so tests can build any state.
 - `ui/state.rs` is pure: `State::update(Input, &Snapshot) -> Action`. It cannot read `/proc`. When it needs process details it sets a refresh request, and `service` in `main.rs` reads them and gives them back with `set_details`.
 - `ui/layout.rs` decides where each card goes and never draws. `ui/panels.rs` has one function for each card. The table card also shows `detail`, `tree` and `boxes`.

@@ -73,7 +73,7 @@ The card title shows the size: `boxes   memory` or `boxes   cpu`. In CPU mode, a
 
 Each process row has a small CPU graph next to the CPU number. It shows the last 16 samples of that process, newest at the right. Each graph scales to the highest value in its own window. A peak below 10% does not fill the graph, so small changes stay flat. The line turns warm when the CPU is high. A new process starts with an empty graph.
 
-The network card shows the total traffic since boot and the peak download and upload rates since otop started. When the card is too narrow, otop drops the peak and keeps the scale label.
+The network card shows the total traffic since boot and the peak download and upload rates since otop started. Recorded history does not count for the peak. When the card is too narrow, otop drops the peak and keeps the scale label.
 
 The default sort is memory, largest first. The detail pane shows the name, PID, state, user, parent, run time, threads, CPU history, memory, disk rates and totals, working directory, and the full command. A dash means the system hides the value. The pane stays open with an "exited" label when the process ends.
 
@@ -88,6 +88,7 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 | `--boxes` | Start in the boxes. |
 | `--per-core` | Start with CPU as a share of one core. |
 | `--heatmap` | Start with the CPU card as a heatmap. |
+| `--record` | Record system load in the background. See [History](#history). Takes no other flag. |
 | `--snapshot <file.svg>` | Write one frame as an SVG file and exit. |
 | `--size <COLSxROWS>` | Frame size for `--snapshot`. Default 160x45. |
 | `--help` | Show help. |
@@ -106,6 +107,34 @@ otop reads `$XDG_CONFIG_HOME/otop/config.toml`. If `XDG_CONFIG_HOME` is not set,
     heatmap = false    # show the CPU card as a heatmap
 
 Flags override the file. An unknown key or a bad value prints the file, the key and the reason, and otop exits with a non-zero code before it draws anything.
+
+## History
+
+The graphs start empty each time you open otop. To open otop with history already there, run the recorder in the background. It is off by default, and it costs nothing when it is off.
+
+The recorder takes one sample each second and keeps the last 10 minutes of:
+
+- CPU, in total and for each core
+- memory
+- GPU load
+- network download and upload rates
+
+It does not record processes or disks. The file is `$XDG_RUNTIME_DIR/otop/history`. It has a fixed size, about 80 KB on a machine with 24 threads. It is in memory, only you can read it, and it is gone when you log out or restart.
+
+With the AUR package, turn the recorder on for your user:
+
+    systemctl --user enable --now otop-record
+
+With another install, copy `otop-record.service` from the archive (in the source it is in `systemd/`) and put the path of your `otop` in it first:
+
+    mkdir -p ~/.config/systemd/user
+    sed "s|/usr/bin/otop|$(command -v otop)|" otop-record.service > ~/.config/systemd/user/otop-record.service
+    systemctl --user daemon-reload
+    systemctl --user enable --now otop-record
+
+After an update of otop, run `systemctl --user restart otop-record`. To turn the recorder off, run `systemctl --user disable --now otop-record`. Without systemd, start `otop --record` in any other way.
+
+otop reads the file once, when it starts. Time with no recording, such as sleep, shows as a gap in the graphs. In the heatmap a gap looks the same as an idle core. How far back you see depends on the sample interval and the width of the card: at 1 s, a card 100 columns wide shows a little over 3 minutes. `--demo` does not use the file.
 
 ## License
 
