@@ -207,8 +207,7 @@ impl Programs {
                 continue;
             }
             *t = t.clamp(0.0, 100.0);
-            // No process has a CPU value at the first sample, and after recorded history its total is replaced.
-            let Some(row) = row_of(i).filter(|r| !r.is_empty()) else {
+            let Some(row) = row_of(i) else {
                 unknown[i] = *t;
                 continue;
             };
@@ -333,18 +332,6 @@ mod tests {
         assert_eq!(s.unknown, [5.0, 6.0, 7.0, 0.0, 0.0]);
         assert_eq!(band(&s, "a").values, [0.0, 0.0, 0.0, 10.0, 20.0]);
         assert_eq!(s.other, [0.0, 0.0, 0.0, 20.0, 20.0]);
-        assert_sums(&s);
-    }
-
-    #[test]
-    fn the_first_sample_with_no_process_cpu_is_not_other() {
-        let mut p = Programs::default();
-        p.record(&[proc(1, 1, "/bin/a", 0.0)]);
-        p.record(&[proc(1, 1, "/bin/a", 20.0)]);
-        // The collector drops its first total after recorded history, so that place holds a recorded one.
-        let s = p.stack(&series(&[50.0, 60.0, 40.0]), 10);
-        assert_eq!(s.unknown, [50.0, 60.0, 0.0]);
-        assert_eq!(s.other, [0.0, 0.0, 20.0]);
         assert_sums(&s);
     }
 

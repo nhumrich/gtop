@@ -215,12 +215,19 @@ fn source(args: &Args, state: &mut State) -> Source {
     }
 }
 
+/// After recorded history, the next live sample replaces the first one, so its programs must not take a place.
+fn record_first(state: &mut State, snap: &sample::Snapshot, demo: bool) {
+    if demo || snap.cpu.usage.values().len() <= 1 {
+        state.record_programs(snap);
+    }
+}
+
 fn write_snapshot(args: &Args, config: &config::Config, path: &str) -> Result<(), String> {
     let mut state = initial_state(args, config);
     let mut src = source(args, &mut state);
     let mut snap = src.first_sample(state.interval_ms).clone();
     state.smooth_cpu(&snap, 0.0);
-    state.record_programs(&snap);
+    record_first(&mut state, &snap, args.demo);
     // Live CPU needs a real interval. The demo has none, so it takes enough samples to fill the row graphs.
     if args.demo {
         for _ in 0..ui::state::CPU_TRAIL {
@@ -324,7 +331,7 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
     let mut src = source(args, &mut state);
     let mut snap = src.first_sample(state.interval_ms).clone();
     state.smooth_cpu(&snap, 0.0);
-    state.record_programs(&snap);
+    record_first(&mut state, &snap, args.demo);
     let mut last_sample = Instant::now();
     let mut next_sample = last_sample + WARM_UP;
     let mut scene: Option<ui::Scene> = None;
@@ -528,6 +535,21 @@ mod tests {
         assert_eq!(initial_state(&run_args(&["--heatmap"]), &off).cpu_view, CpuView::Heatmap);
         let file = config::Config { heatmap: true, ..config::Config::default() };
         assert_eq!(initial_state(&run_args(&[]), &file).cpu_view, CpuView::Heatmap);
+    }
+
+    #[test]
+    fn a_first_sample_that_will_be_replaced_adds_no_programs() {
+        let mut snap = sample::Snapshot::default();
+        snap.cpu.usage.push(10.0);
+        let recorded = |snap: &sample::Snapshot, demo| {
+            let mut state = State::new(1000);
+            record_first(&mut state, snap, demo);
+            state.programs.len()
+        };
+        assert_eq!(recorded(&snap, false), 1, "no recorded history: the first sample stays");
+        snap.cpu.usage.push(20.0);
+        assert_eq!(recorded(&snap, false), 0, "the next sample replaces it");
+        assert_eq!(recorded(&snap, true), 1, "the demo keeps every sample");
     }
 
     #[test]
