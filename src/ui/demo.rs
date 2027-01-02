@@ -28,11 +28,24 @@ pub struct Demo {
     pub snap: Snapshot,
     t: u32,
     rng: Rng,
+    /// Quiet level of each process, in the order of `snap.processes`.
+    bases: Vec<f32>,
 }
 
 impl Demo {
     pub fn new() -> Self {
-        let mut demo = Self { snap: base(), t: 0, rng: Rng::new(7) };
+        Self::with(false)
+    }
+
+    /// The same machine plus names that try to break the drawing.
+    #[cfg(test)]
+    pub fn hostile() -> Self {
+        Self::with(true)
+    }
+
+    fn with(hostile: bool) -> Self {
+        let (snap, bases) = build(hostile);
+        let mut demo = Self { snap, t: 0, rng: Rng::new(7), bases };
         for _ in 0..360 {
             demo.step();
         }
@@ -47,7 +60,7 @@ impl Demo {
     /// Fake `/proc` facts. Other users' processes hide io and cwd, as the real kernel does.
     pub fn details(&self, pid: u32) -> Option<Details> {
         let p = self.snap.processes.iter().find(|p| p.pid == pid)?;
-        let mine = p.user == "nick";
+        let mine = p.user == "ada";
         let t = f64::from(self.t);
         let wobble = 0.5 + 0.5 * (t / 5.0 + f64::from(pid)).sin();
         Some(Details {
@@ -56,7 +69,7 @@ impl Demo {
             name: p.name.clone(),
             state: if p.cpu > 1.0 { "running" } else { "sleeping" }.into(),
             user: p.user.clone(),
-            parent: Some((1, "systemd".into())),
+            parent: p.parent.and_then(|id| self.snap.processes.iter().find(|q| q.pid == id)).map(|q| (q.pid, q.name.clone())),
             elapsed_secs: Some(u64::from(pid) * 37 % 400_000 + 90),
             threads: Some(1 + pid % 40),
             memory: p.memory,
@@ -64,7 +77,7 @@ impl Demo {
             write_rate: mine.then_some(3.1e5 * wobble),
             read_total: mine.then_some(u64::from(pid) * 9_000_000),
             write_total: mine.then_some(u64::from(pid) * 1_100_000),
-            cwd: mine.then(|| "/home/nick/projects/otop".to_owned()),
+            cwd: mine.then(|| "/home/ada/projects/otop".to_owned()),
             command: p.command.clone(),
         })
     }
@@ -82,7 +95,7 @@ impl Demo {
         let mover = (self.t as usize / 12 * 7) % n;
         let cores = (0..n)
             .map(|i| {
-                let quiet = 3.0 + cpu * 0.08 * wave(t, 17.0 + i as f32, i as f32) + noise(&mut self.rng, 5.0);
+                let quiet = 4.0 + cpu * 0.3 * wave(t, 17.0 + i as f32, i as f32) + noise(&mut self.rng, 6.0);
                 let load = if i == PINNED {
                     96.0 + noise(&mut self.rng, 6.0)
                 } else if i == mover {
@@ -99,10 +112,10 @@ impl Demo {
         s.cpu.frequency_mhz = 3200 + (1900.0 * wave(t, 23.0, 1.0)) as u64;
         s.cpu.temperature_c = Some(44.0 + cpu * 0.35);
 
-        let used = 18.0 + 6.0 * wave(t, 90.0, 0.5);
+        let used = 15.0 + 8.0 * wave(t, 90.0, 0.5) + 1.5 * wave(t, 23.0, 1.0);
         s.memory.used = (used * GIB as f32) as u64;
         s.memory.available = s.memory.total - s.memory.used - 2 * GIB;
-        s.memory.usage.push(used / 62.0 * 100.0);
+        s.memory.usage.push(used / 32.0 * 100.0);
 
         let g = &mut s.gpus[0];
         let load = 12.0 + 70.0 * wave(t, 55.0, 3.0) + noise(&mut self.rng, 6.0);
@@ -128,15 +141,13 @@ impl Demo {
         s.host.load = [f64::from(cpu / 100.0 * 14.0), f64::from(cpu / 100.0 * 12.0), 7.9];
         for (i, p) in s.processes.iter_mut().enumerate() {
             let w = wave(t, 7.0 + i as f32, i as f32 * 1.7);
-            let base = BASE_CPU[i % BASE_CPU.len()];
+            let base = self.bases[i];
             // A fast burst on top of the slow drift, so the row graphs show shapes within 16 samples.
             let burst = wave(t, 0.9 + (i % 5) as f32 * 0.5, i as f32 * 2.1).powi(3);
             p.cpu = (base * (0.5 + w) + base * 1.6 * burst + noise(&mut self.rng, 0.4)).clamp(0.0, 100.0);
         }
     }
 }
-
-const BASE_CPU: [f32; 12] = [38.0, 21.0, 14.0, 9.0, 6.5, 4.2, 2.5, 1.4, 0.9, 0.4, 0.2, 0.0];
 
 fn series_of(len: usize, f: impl Fn(usize) -> f32) -> Series {
     let mut s = Series::default();
@@ -146,52 +157,98 @@ fn series_of(len: usize, f: impl Fn(usize) -> f32) -> Series {
     s
 }
 
-fn base() -> Snapshot {
-    let proc_list = [
-        ("firefox", "/usr/lib/firefox/firefox -contentproc -isForBrowser", "nick", 3.1),
-        ("cargo", "cargo build --release --workspace", "nick", 1.2),
-        ("rustc", "rustc --crate-name otop --edition=2024 src/main.rs", "nick", 2.4),
-        ("code", "/opt/visual-studio-code/code --type=renderer --enable-crash-reporter", "nick", 1.9),
-        ("ghostty", "ghostty", "nick", 0.4),
-        ("pipewire", "/usr/bin/pipewire", "nick", 0.1),
-        ("Xwayland", "Xwayland :0 -rootless -terminate 10 -core", "nick", 0.3),
-        ("systemd-journald", "/usr/lib/systemd/systemd-journald", "root", 0.1),
-        ("dockerd", "/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock", "root", 0.6),
-        ("postgres", "postgres: checkpointer", "postgres", 0.5),
-        ("ollama", "/usr/local/bin/ollama serve", "ollama", 5.2),
-        ("kworker/3:1-events", "kworker/3:1-events", "root", 0.0),
-        ("\u{65e5}\u{672c}\u{8a9e}-app", "/opt/app/\u{65e5}\u{672c}\u{8a9e}", "nick", 0.2),
-        ("evil\x1b[31mname\x07", "bad\x1b]0;title\x07 command", "nick", 0.1),
-        ("sshd", "sshd: /usr/bin/sshd -D [listener] 0 of 10-100 startups", "root", 0.0),
-        ("NetworkManager", "/usr/bin/NetworkManager --no-daemon", "root", 0.1),
-        ("slack", "/usr/lib/slack/slack --type=gpu-process", "nick", 1.1),
-        ("tgk-demo", "/home/nick/tgk-demo --fullscreen", "nick", 0.3),
-        ("node", "node /home/nick/app/server.js --port 8080", "nick", 0.8),
-        ("zsh", "-zsh", "nick", 0.0),
-    ];
-    let mut processes: Vec<Process> = (0..60u32)
-        .map(|i| {
-            let (name, command, user, mem) = proc_list[i as usize % proc_list.len()];
-            let pid = 1000 + i * 137 % 9000 + i;
-            Process {
-                pid,
-                parent: None,
-                start: u64::from(pid) * 1000,
-                name: if i < 20 { name.to_owned() } else { format!("{name}-{i}") },
-                command: command.to_owned(),
-                user: user.to_owned(),
-                cpu: 0.0,
-                threads: 1 + (i * 7 % 23) * (i % 4 + 1),
-                memory: ((mem + f64::from(i % 5) * 0.2) * GIB as f64) as u64 / 2,
-            }
+/// One row of the fake machine: pid, parent pid (0 for none), name, command, user, MiB, threads, CPU share of the machine.
+type Row = (u32, u32, &'static str, &'static str, &'static str, u32, u32, f32);
+
+#[rustfmt::skip]
+const MACHINE: &[Row] = &[
+    (1, 0, "systemd", "/sbin/init", "root", 14, 1, 0.0),
+    (2, 0, "kthreadd", "kthreadd", "root", 0, 1, 0.0),
+    (41, 2, "kworker/u48:2-events_unbound", "kworker/u48:2-events_unbound", "root", 0, 1, 0.3),
+    (612, 1, "systemd-journald", "/usr/lib/systemd/systemd-journald", "root", 98, 1, 0.1),
+    (640, 1, "systemd-udevd", "/usr/lib/systemd/systemd-udevd", "root", 24, 1, 0.0),
+    (720, 1, "systemd-logind", "/usr/lib/systemd/systemd-logind", "root", 12, 1, 0.0),
+    (731, 1, "dbus-daemon", "/usr/bin/dbus-daemon --system --address=systemd: --nofork", "dbus", 8, 1, 0.0),
+    (745, 1, "NetworkManager", "/usr/bin/NetworkManager --no-daemon", "root", 38, 4, 0.1),
+    (752, 1, "sshd", "sshd: /usr/bin/sshd -D [listener] 0 of 10-100 startups", "root", 9, 1, 0.0),
+    (760, 1, "containerd", "/usr/bin/containerd", "root", 64, 18, 0.2),
+    (790, 1, "dockerd", "/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock", "root", 182, 22, 0.4),
+    (3001, 790, "docker-proxy", "/usr/bin/docker-proxy -proto tcp -host-port 5432 -container-port 5432", "root", 5, 6, 0.0),
+    (3010, 790, "docker-proxy", "/usr/bin/docker-proxy -proto tcp -host-port 6379 -container-port 6379", "root", 5, 6, 0.0),
+    (3090, 1, "containerd-shim", "/usr/bin/containerd-shim-runc-v2 -namespace moby -id 9f2c1a", "root", 14, 10, 0.0),
+    (3100, 3090, "node", "node /app/server.js --port 8080", "ada", 210, 11, 0.6),
+    (801, 1, "postgres", "/usr/bin/postgres -D /var/lib/postgres/data", "postgres", 72, 1, 0.1),
+    (812, 801, "postgres", "postgres: checkpointer", "postgres", 58, 1, 0.1),
+    (813, 801, "postgres", "postgres: background writer", "postgres", 12, 1, 0.0),
+    (814, 801, "postgres", "postgres: walwriter", "postgres", 11, 1, 0.0),
+    (815, 801, "postgres", "postgres: autovacuum launcher", "postgres", 14, 1, 0.0),
+    (830, 1, "ollama", "/usr/local/bin/ollama serve", "ollama", 640, 24, 0.5),
+    (4120, 830, "ollama", "/usr/local/bin/ollama runner --model /var/lib/ollama/blobs/sha256-6a0746a1 --port 41327", "ollama", 5800, 16, 4.0),
+    (845, 1, "cupsd", "/usr/bin/cupsd -l", "root", 11, 2, 0.0),
+    (851, 1, "bluetoothd", "/usr/lib/bluetooth/bluetoothd", "root", 7, 1, 0.0),
+    (870, 1, "redis-server", "/usr/bin/redis-server 127.0.0.1:6379", "redis", 18, 5, 0.1),
+    (880, 1, "nginx", "nginx: master process /usr/bin/nginx", "root", 6, 1, 0.0),
+    (881, 880, "nginx", "nginx: worker process", "http", 9, 1, 0.0),
+    (882, 880, "nginx", "nginx: worker process", "http", 9, 1, 0.0),
+    (905, 1, "systemd-resolved", "/usr/lib/systemd/systemd-resolved", "systemd-resolve", 22, 1, 0.0),
+    (1402, 1, "systemd", "/usr/lib/systemd/systemd --user", "ada", 16, 1, 0.0),
+    (1430, 1402, "pipewire", "/usr/bin/pipewire", "ada", 14, 3, 0.2),
+    (1431, 1402, "wireplumber", "/usr/bin/wireplumber", "ada", 34, 5, 0.1),
+    (1433, 1402, "pipewire-pulse", "/usr/bin/pipewire-pulse", "ada", 12, 3, 0.1),
+    (1455, 1402, "sway", "sway", "ada", 96, 4, 0.8),
+    (1460, 1455, "Xwayland", "Xwayland :0 -rootless -terminate 10 -core", "ada", 88, 5, 0.4),
+    (2001, 1455, "ghostty", "ghostty", "ada", 210, 6, 0.7),
+    (2010, 2001, "zsh", "-zsh", "ada", 9, 1, 0.0),
+    (2011, 2001, "zsh", "-zsh", "ada", 9, 1, 0.0),
+    (2140, 2010, "cargo", "cargo build --release --workspace", "ada", 96, 3, 0.4),
+    (2155, 2140, "rustc", "rustc --crate-name otop --edition=2024 src/main.rs --crate-type bin -C opt-level=3", "ada", 1400, 14, 9.0),
+    (2156, 2140, "rustc", "rustc --crate-name tgk --edition=2024 src/lib.rs --crate-type lib", "ada", 820, 9, 5.5),
+    (2157, 2140, "cc", "cc -m64 -Wl,--as-needed -o target/release/build/ring-9c1d", "ada", 24, 1, 0.0),
+    (2300, 2011, "nvim", "nvim src/ui/panels.rs", "ada", 180, 3, 0.1),
+    (2310, 2300, "rust-analyzer", "/home/ada/.rustup/toolchains/stable/bin/rust-analyzer", "ada", 1900, 22, 2.8),
+    (2320, 2011, "otop", "otop", "ada", 24, 4, 1.0),
+    (2100, 1455, "firefox", "/usr/lib/firefox/firefox", "ada", 2600, 78, 1.6),
+    (2180, 2100, "Isolated Web Co", "/usr/lib/firefox/firefox -contentproc -isForBrowser 1 tab", "ada", 880, 24, 2.2),
+    (2190, 2100, "Isolated Web Co", "/usr/lib/firefox/firefox -contentproc -isForBrowser 2 tab", "ada", 640, 20, 1.4),
+    (2195, 2100, "Web Content", "/usr/lib/firefox/firefox -contentproc -isForBrowser 3 tab", "ada", 420, 18, 0.9),
+    (2200, 2100, "RDD Process", "/usr/lib/firefox/firefox -contentproc rdd", "ada", 60, 9, 0.1),
+    (2205, 2100, "Socket Process", "/usr/lib/firefox/firefox -contentproc socket", "ada", 48, 7, 0.1),
+    (2210, 2100, "Privileged Cont", "/usr/lib/firefox/firefox -contentproc -isForBrowser privileged", "ada", 260, 16, 0.3),
+    (2215, 2100, "WebExtensions", "/usr/lib/firefox/firefox -contentproc -isForBrowser extension", "ada", 190, 14, 0.1),
+    (2405, 1455, "code", "/opt/visual-studio-code/code", "ada", 540, 32, 0.6),
+    (2410, 2405, "code", "/opt/visual-studio-code/code --type=zygote", "ada", 90, 5, 0.0),
+    (2420, 2405, "code", "/opt/visual-studio-code/code --type=gpu-process", "ada", 310, 14, 1.0),
+    (2430, 2405, "code", "/opt/visual-studio-code/code --type=renderer", "ada", 780, 20, 1.5),
+    (2440, 2405, "code", "/opt/visual-studio-code/code --type=utility --utility-sub-type=node.mojom.NodeService", "ada", 520, 14, 0.4),
+    (2600, 1455, "slack", "/usr/lib/slack/slack", "ada", 420, 28, 0.5),
+    (2610, 2600, "slack", "/usr/lib/slack/slack --type=gpu-process", "ada", 190, 12, 0.6),
+    (2620, 2600, "slack", "/usr/lib/slack/slack --type=renderer", "ada", 460, 16, 1.0),
+    (2800, 1455, "mpv", "mpv --vo=gpu-next ~/videos/talk.mkv", "ada", 140, 22, 2.5),
+];
+
+fn build(hostile: bool) -> (Snapshot, Vec<f32>) {
+    let mut rows = MACHINE.to_vec();
+    if hostile {
+        // Low pids, so a sort by pid shows them on the first page.
+        rows.push((5, 0, "evil\x1b[31mname\x07", "bad\x1b]0;title\x07 command", "ada", 6, 1, 0.1));
+        rows.push((6, 0, "\u{65e5}\u{672c}\u{8a9e}-app", "/opt/app/\u{65e5}\u{672c}\u{8a9e}", "ada", 20, 2, 0.2));
+    }
+    let processes = rows
+        .iter()
+        .map(|&(pid, parent, name, command, user, mib, threads, _)| Process {
+            pid,
+            parent: (parent != 0).then_some(parent),
+            start: u64::from(pid) * 1000,
+            name: name.to_owned(),
+            command: command.to_owned(),
+            user: user.to_owned(),
+            cpu: 0.0,
+            threads,
+            memory: u64::from(mib) << 20,
         })
         .collect();
-    // A three-way tree under the first five roots, so tree mode has something to show.
-    let pids: Vec<u32> = processes.iter().map(|p| p.pid).collect();
-    for (i, p) in processes.iter_mut().enumerate().skip(5) {
-        p.parent = Some(pids[(i - 5) / 3]);
-    }
-    Snapshot {
+    let bases = rows.iter().map(|r| r.7).collect();
+    let mut snap = Snapshot {
         host: Host {
             name: "orbit".into(),
             kernel: "7.3.6-arch1-2".into(),
@@ -199,7 +256,7 @@ fn base() -> Snapshot {
             load: [0.0; 3],
         },
         cpu: Cpu {
-            model: "AMD Ryzen 9 7950X 16-Core Processor".into(),
+            model: "AMD Ryzen 9 7900X 12-Core Processor".into(),
             usage: Series::default(),
             cores: vec![0.0; 24],
             core_history: Vec::new(),
@@ -207,7 +264,7 @@ fn base() -> Snapshot {
             temperature_c: Some(60.0),
         },
         memory: Memory {
-            total: 62 * GIB,
+            total: 32 * GIB,
             used: 20 * GIB,
             available: 40 * GIB,
             cached: 11 * GIB + GIB / 3,
@@ -217,7 +274,7 @@ fn base() -> Snapshot {
         },
         gpus: vec![
             Gpu {
-                name: "NVIDIA GeForce RTX 4090".into(),
+                name: "AMD Radeon RX 7900 XTX".into(),
                 usage: Series::default(),
                 vram_total: 24 * GIB,
                 vram_used: 8 * GIB,
@@ -225,7 +282,7 @@ fn base() -> Snapshot {
                 power_w: Some(180.0),
             },
             Gpu {
-                name: "AMD Radeon Graphics (iGPU)".into(),
+                name: "Radeon 610M".into(),
                 usage: series_of(60, |i| (i % 9) as f32),
                 vram_total: 512 << 20,
                 vram_used: 190 << 20,
@@ -237,16 +294,20 @@ fn base() -> Snapshot {
         disks: vec![
             Disk { mount: "/".into(), total: 931 * GIB, used: 412 * GIB, read: 0.0, write: 0.0 },
             Disk { mount: "/home".into(), total: 1862 * GIB, used: 1790 * GIB, read: 0.0, write: 0.0 },
-            Disk { mount: "/mnt/storage/archive-with-a-very-long-name".into(), total: 7450 * GIB, used: 5100 * GIB, read: 0.0, write: 0.0 },
+            Disk { mount: "/mnt/media".into(), total: 7450 * GIB, used: 5100 * GIB, read: 0.0, write: 0.0 },
         ],
         processes,
+    };
+    if hostile {
+        snap.disks[2].mount = "/mnt/storage/archive-with-a-very-long-name".into();
     }
+    (snap, bases)
 }
 
-/// A snapshot with history, ready to draw.
+/// A snapshot with history, ready to draw. It holds the hostile names the tests need.
 #[cfg(test)]
 pub fn snapshot() -> Snapshot {
-    Demo::new().snap
+    Demo::hostile().snap
 }
 
 #[cfg(test)]
