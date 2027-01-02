@@ -369,7 +369,8 @@ mod tests {
     #[test]
     fn the_ring_keeps_the_newest_slots_and_a_restart_continues_it() {
         let temp = Temp::new("ring");
-        let now = now_ms();
+        // Not the real clock: a machine that started less than 700 s ago would give times before its boot.
+        let now = 1_000_000;
         filled(&temp, 300, now - 400_000);
         filled(&temp, 400, now);
         let got = parse(&fs::read(temp.file()).expect("read"), &M, now);
