@@ -269,6 +269,7 @@ impl Canvas {
     }
 
     /// A smooth line with a soft fill. `vals` are 0..=1, oldest first; the newest sits at the right edge.
+    /// A value that is not finite is a missing sample: it leaves a gap in the line.
     #[allow(clippy::too_many_arguments)]
     pub fn graph(&mut self, x: f32, y: f32, w: f32, h: f32, vals: &[f32], c: Rgb, grow: Grow) {
         if w < 4.0 || h < 4.0 || vals.is_empty() {
@@ -285,15 +286,24 @@ impl Canvas {
         let sign = if grow == Grow::Up { -1.0 } else { 1.0 };
         let right = x + w;
         let n = vals.len();
-        let pts: Vec<(f32, f32)> = vals
+        let pts: Vec<Option<(f32, f32)>> = vals
             .iter()
             .enumerate()
-            .map(|(i, v)| {
-                let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-                (right - (n - 1 - i) as f32 * step, base + sign * v * span)
-            })
+            .map(|(i, v)| v.is_finite().then(|| (right - (n - 1 - i) as f32 * step, base + sign * v.clamp(0.0, 1.0) * span)))
             .collect();
+        for run in pts.split(Option::is_none) {
+            let run: Vec<(f32, f32)> = run.iter().flatten().copied().collect();
+            self.graph_run(&run, y, h, base, c, grow);
+        }
+    }
 
+    /// One unbroken part of a graph. `pts` are pixels, left to right.
+    #[allow(clippy::too_many_arguments)]
+    fn graph_run(&mut self, pts: &[(f32, f32)], y: f32, h: f32, base: f32, c: Rgb, grow: Grow) {
+        let n = pts.len();
+        if n == 0 {
+            return;
+        }
         let trace = |pb: &mut PathBuilder| {
             for i in 0..n.saturating_sub(1) {
                 let (p0, p1, p2) = (pts[i.saturating_sub(1)], pts[i], pts[i + 1]);
@@ -630,6 +640,20 @@ mod tests {
         cv.put(9, 1, "outside", st);
         assert_eq!(cv.runs.len(), 1);
         assert_eq!(cv.runs[0].text, "hello");
+    }
+
+    #[test]
+    fn graph_leaves_missing_samples_empty() {
+        let t = Theme::new(None, None);
+        let bg = t.bg;
+        let gap = f32::NAN;
+        let mut cv = Canvas::new(10, 5, (10, 20), &t);
+        // One sample each 5 px: the line covers x 50..=65 and 90..=100.
+        cv.graph(0.0, 0.0, 100.0, 100.0, &[0.8, 0.8, 0.8, 0.8, gap, gap, gap, gap, 0.8, 0.8, 0.8], t.cpu, Grow::Up);
+        let drawn = |x: u32| (0..100).any(|y| px(&cv, x, y) != bg);
+        assert!(drawn(58) && drawn(95), "samples on both sides of the gap");
+        assert!((69..87).all(|x| !drawn(x)), "no line, fill or zero in the gap");
+        assert!(!drawn(40), "nothing before the first sample");
     }
 
     #[test]

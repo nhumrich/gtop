@@ -1,5 +1,6 @@
 mod collect;
 mod config;
+mod history;
 mod sample;
 mod ui;
 
@@ -28,6 +29,8 @@ Options:
   --boxes                start in the treemap (by CPU or memory, as the sort)
   --per-core             show process CPU as a share of one core
   --heatmap              show the CPU card as a per-core heatmap
+  --record               record the last 10 minutes of CPU, memory, GPU and
+                         network in the background, for the graphs to start with
   --details              open the detail pane of the first row in --snapshot
   --help                 show this help
   --version              show the version
@@ -52,11 +55,15 @@ struct Args {
 
 enum Parsed {
     Run(Args),
+    Record,
     Exit(String),
 }
 
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, boxes: false, per_core: false, heatmap: false };
+    if args.iter().any(|a| a == "--record") {
+        return if args.len() == 1 { Ok(Parsed::Record) } else { Err("--record takes no other option".to_owned()) };
+    }
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -107,6 +114,20 @@ impl Source {
         }
     }
 
+    /// The first sample, after the recorded history if there is one.
+    fn first_sample(&mut self, interval_ms: u32) -> &sample::Snapshot {
+        match self {
+            Self::Demo(d) => d.sample(),
+            Self::Live(c) => {
+                c.sample();
+                let next = history::now_ms() + WARM_UP.as_millis() as i64;
+                let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+                let rows = history::load(runtime.as_deref(), &c.machine(), next, interval_ms);
+                c.insert_history(&rows)
+            }
+        }
+    }
+
     fn details(&mut self, pid: u32, start: Option<u64>) -> Option<sample::Details> {
         match self {
             Self::Demo(d) => d.details(pid).filter(|d| start.is_none_or(|s| s == d.start)),
@@ -136,6 +157,7 @@ fn main() -> ExitCode {
             println!("{text}");
             Ok(())
         }
+        Parsed::Record => history::record(std::env::var_os("XDG_RUNTIME_DIR").as_deref()),
         Parsed::Run(args) => match settings(&args) {
             Ok(config) => match &args.snapshot {
                 Some(path) => write_snapshot(&args, &config, path),
@@ -187,7 +209,7 @@ fn source(args: &Args) -> Source {
 fn write_snapshot(args: &Args, config: &config::Config, path: &str) -> Result<(), String> {
     let mut src = source(args);
     let mut state = initial_state(args, config);
-    let mut snap = src.sample().clone();
+    let mut snap = src.first_sample(state.interval_ms).clone();
     state.smooth_cpu(&snap, 0.0);
     // Live CPU needs a real interval. The demo has none, so it takes enough samples to fill the row graphs.
     if args.demo {
@@ -287,8 +309,8 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
         )
         .map_err(err)?;
     let mut src = source(args);
-    let mut snap = src.sample().clone();
     let mut state = initial_state(args, config);
+    let mut snap = src.first_sample(state.interval_ms).clone();
     state.smooth_cpu(&snap, 0.0);
     let mut last_sample = Instant::now();
     let mut next_sample = last_sample + WARM_UP;
@@ -453,6 +475,14 @@ mod tests {
         assert!(a.demo);
         assert_eq!(a.interval, Some(250));
         assert_eq!(a.size, (80, 24));
+    }
+
+    #[test]
+    fn record_is_a_mode_of_its_own() {
+        assert!(matches!(parse_args(&args(&["--record"])), Ok(Parsed::Record)));
+        assert!(parse_args(&args(&["--record", "--demo"])).is_err());
+        assert!(parse_args(&args(&["--interval", "500", "--record"])).is_err());
+        assert!(HELP.contains("--record"));
     }
 
     fn run_args(list: &[&str]) -> Args {

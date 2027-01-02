@@ -32,7 +32,7 @@ jobs:
         run: |
           name="otop-$GITHUB_REF_NAME-$TARGET"
           mkdir "$name"
-          cp "target/$TARGET/release/otop" README.md LICENSE "$name/"
+          cp "target/$TARGET/release/otop" README.md LICENSE systemd/otop-record.service "$name/"
           strip "$name/otop"
           "$name/otop" --version
           "$name/otop" --snapshot /tmp/check.svg

@@ -8,7 +8,7 @@ description = "A system monitor for the terminal"
 repository = "https://github.com/nhumrich/otop"
 
 [dependencies]
-rustix = { version = "1.1.7", features = ["param", "process"] }
+rustix = { version = "1.1.7", features = ["fs", "param", "process", "time"] }
 sysinfo = "0.40.5"
 tgk = { version = "0.2.1", default-features = false }
 tiny-skia = "0.12.0"

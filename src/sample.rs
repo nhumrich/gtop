@@ -16,7 +16,11 @@ impl Series {
         self.0.push_back(value);
     }
 
-    /// Oldest first.
+    fn drop_newest(&mut self) {
+        self.0.pop_back();
+    }
+
+    /// Oldest first. NaN marks a time with no data, which only recorded history can have.
     pub fn values(&self) -> impl DoubleEndedIterator<Item = f32> + ExactSizeIterator + '_ {
         self.0.iter().copied()
     }
@@ -36,6 +40,40 @@ pub struct Snapshot {
     pub network: Network,
     pub disks: Vec<Disk>,
     pub processes: Vec<Process>,
+}
+
+impl Snapshot {
+    /// The series that the recorder keeps, always in this order: total CPU, each core, memory,
+    /// each GPU, download, upload.
+    fn recorded(&mut self) -> impl Iterator<Item = &mut Series> {
+        std::iter::once(&mut self.cpu.usage)
+            .chain(&mut self.cpu.core_history)
+            .chain(std::iter::once(&mut self.memory.usage))
+            .chain(self.gpus.iter_mut().map(|g| &mut g.usage))
+            .chain([&mut self.network.down, &mut self.network.up])
+    }
+
+    /// The newest value of each recorded series.
+    pub fn readings(&mut self) -> Vec<f32> {
+        self.recorded().map(|s| s.last()).collect()
+    }
+
+    /// Puts recorded rows, oldest first, before the newest sample. The network peaks stay as they are,
+    /// because they count from the start of the program.
+    pub fn insert_history(&mut self, rows: &[Vec<f32>]) {
+        let newest = self.readings();
+        self.drop_newest();
+        for row in rows.iter().chain([&newest]) {
+            for (series, v) in self.recorded().zip(row) {
+                series.push(*v);
+            }
+        }
+    }
+
+    /// Takes the newest sample out of each recorded series.
+    pub fn drop_newest(&mut self) {
+        self.recorded().for_each(Series::drop_newest);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,6 +224,30 @@ mod tests {
         cpu.push_cores(vec![2.0, 3.0]);
         assert_eq!(cpu.core_history[0].values().collect::<Vec<_>>(), [10.0, 11.0, 1.0, 2.0]);
         assert_eq!(cpu.core_history[1].values().collect::<Vec<_>>(), [3.0]);
+    }
+
+    #[test]
+    fn history_goes_before_the_newest_sample_and_leaves_the_peaks() {
+        let mut s = Snapshot { gpus: vec![Gpu::default()], ..Snapshot::default() };
+        s.cpu.usage.push(1.0);
+        s.cpu.push_cores(vec![2.0, 3.0]);
+        s.memory.usage.push(4.0);
+        s.gpus[0].usage.push(5.0);
+        s.network.push_rates(6.0, 7.0);
+        assert_eq!(s.readings(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+
+        let row = |v: f32| vec![v, v + 1.0, v + 2.0, v + 3.0, v + 4.0, v + 5.0, v + 6.0];
+        s.insert_history(&[row(10.0), row(20.0)]);
+        assert_eq!(s.cpu.usage.values().collect::<Vec<_>>(), [10.0, 20.0, 1.0]);
+        assert_eq!(s.cpu.core_history[1].values().collect::<Vec<_>>(), [12.0, 22.0, 3.0]);
+        assert_eq!(s.cpu.cores, [2.0, 3.0], "the current use stays live");
+        assert_eq!(s.memory.usage.values().collect::<Vec<_>>(), [13.0, 23.0, 4.0]);
+        assert_eq!(s.gpus[0].usage.values().collect::<Vec<_>>(), [14.0, 24.0, 5.0]);
+        assert_eq!(s.network.up.values().collect::<Vec<_>>(), [16.0, 26.0, 7.0]);
+        assert_eq!((s.network.peak_down, s.network.peak_up), (6.0, 7.0), "peaks count from the start of otop");
+
+        s.drop_newest();
+        assert_eq!(s.network.down.values().collect::<Vec<_>>(), [15.0, 25.0]);
     }
 
     #[test]
