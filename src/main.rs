@@ -293,6 +293,8 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
     let mut last_sample = Instant::now();
     let mut next_sample = last_sample + WARM_UP;
     let mut scene: Option<ui::Scene> = None;
+    // Last pointer cell, to find what lies under it again after a new frame.
+    let mut pointer: Option<(u16, u16)> = None;
     app.request_redraw(surface).map_err(err)?;
 
     loop {
@@ -327,7 +329,8 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
                             let row = (p.position.y / cell.1.max(1)) as u16;
                             s.hit_at(col, row)
                         });
-                        if let Some(hit) = hit {
+                        pointer = Some(((p.position.x / cell.0.max(1)) as u16, (p.position.y / cell.1.max(1)) as u16));
+                        if let Some(hit) = hit.filter(|h| !matches!(h, Hit::Disk(_))) {
                             action = state.update(Input::Click(hit), &snap);
                             service(&mut src, &mut state);
                             dirty = true;
@@ -342,6 +345,14 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
                             tgk::PointerShape::Default
                         };
                         let _ = app.set_pointer_shape(surface, shape);
+                        pointer = Some(((p.position.x / cell.0.max(1)) as u16, (p.position.y / cell.1.max(1)) as u16));
+                        // A frame costs milliseconds, so only a change of the hovered disk redraws.
+                        let before = state.hover.clone();
+                        state.update(Input::Hover(over), &snap);
+                        dirty |= state.hover != before;
+                    } else if matches!(p.kind, tgk::PointerKind::Leave) {
+                        pointer = None;
+                        dirty |= state.hover.take().is_some();
                     }
                 }
                 _ => {}
@@ -385,7 +396,14 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
             state.refit(&snap);
             let caps = app.capabilities();
             let theme = Theme::new(caps.background.map(rgb), caps.foreground.map(rgb));
-            let built = ui::render(&snap, &state, (cols, rows), cell, &theme);
+            let mut built = ui::render(&snap, &state, (cols, rows), cell, &theme);
+            // The disks may have moved under a still pointer, so look again; the second frame settles it.
+            let under = pointer.and_then(|(c, r)| built.hit_at(c, r));
+            let before = state.hover.clone();
+            state.update(Input::Hover(under), &snap);
+            if state.hover != before {
+                built = ui::render(&snap, &state, (cols, rows), cell, &theme);
+            }
             present(app, surface, &built).map_err(err)?;
             scene = Some(built);
         }

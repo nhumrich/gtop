@@ -542,6 +542,7 @@ pub fn disks(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
     }
     for (i, d) in list.iter().take(shown).enumerate() {
         let row = c.row + 1 + (i * per) as u16;
+        cv.hits.push((Rect::new(c.col, row, c.cols, per as u16), Hit::Disk(i)));
         if two_row {
             disk_two_rows(cv, c, row, d);
         } else {
@@ -653,6 +654,7 @@ fn disk_donut(cv: &mut Canvas, c: Rect, plan: &DonutPlan, i: usize, d: &Disk) {
     let pct_w = tgk::TextLayer::width_of(&pct_txt);
     let g = plan.geometry(cv, c, i, pct_w);
     let col0 = c.col + plan.left + plan.col_w * i as u16;
+    cv.hits.push((Rect::new(col0, c.row + 1, plan.col_w, c.rows - 1), Hit::Disk(i)));
     let centred = |cv: &mut Canvas, row: u16, text: &str, style: Style| {
         let fitted = tgk::TextLayer::truncate(&format::clean(text), plan.col_w - 2);
         let w = tgk::TextLayer::width_of(&fitted);
@@ -1020,6 +1022,58 @@ pub fn confirm(cv: &mut Canvas, screen: Rect, pid: u32, name: &str, force: bool)
         inner.row + 2,
         &[("y", cv.bold(t.fg)), (" confirm    ", cv.style(t.dim)), ("any other key", cv.bold(t.fg)), (" cancel", cv.style(t.dim))],
     );
+}
+
+/// Details of one disk, in a box beside `over` (the disk's hit area), away from the `others`. Draws nothing when no
+/// place inside the screen leaves `over` free, so the box never hides the disk under the pointer.
+pub fn disk_tip(cv: &mut Canvas, screen: Rect, over: Rect, others: &[Rect], d: &Disk) {
+    let t = cv.theme.clone();
+    let pct = disk_pct(d);
+    // `used` is total minus what a normal user may still write, so blocks kept for root are not free here.
+    let avail = d.total.saturating_sub(d.used);
+    let (dim, val) = (cv.style(t.dim), cv.style(t.fg));
+    let label = |s: &'static str| (s, dim);
+    let used = format!("{} / {}", format::bytes(d.used), format::bytes(d.total));
+    let pct_txt = format::percent(pct);
+    let avail_txt = format::bytes(avail);
+    let read = format::rate(d.read);
+    let write = format::rate(d.write);
+    let lines: [Vec<(&str, Style)>; 4] = [
+        vec![(&d.mount, cv.bold(t.fg))],
+        vec![label("Used   "), (&used, val), ("  ", dim), (&pct_txt, cv.bold(t.level(pct, t.disk)))],
+        vec![label("Avail  "), (&avail_txt, val)],
+        vec![label("Read "), (&read, val), label("  Write "), (&write, val)],
+    ];
+    let clean: Vec<String> = lines.iter().map(|l| l.iter().map(|(x, _)| format::clean(x)).collect::<String>()).collect();
+    let text_w = clean.iter().map(|l| tgk::TextLayer::width_of(l)).max().unwrap_or(0).min(44);
+    let (w, h) = (text_w + 4, lines.len() as u16 + 2);
+    if w > screen.cols || h > screen.rows {
+        return;
+    }
+    let clamp_col = |c: u16| c.min(screen.right() - w);
+    let clamp_row = |r: u16| r.min(screen.bottom() - h);
+    let middle = clamp_row(over.row.saturating_sub(h.saturating_sub(over.rows) / 2));
+    let candidates = [
+        (over.right(), middle),
+        (over.col.wrapping_sub(w), middle),
+        (clamp_col(over.col), over.bottom()),
+        (clamp_col(over.col), over.row.wrapping_sub(h)),
+    ];
+    let fits = |&(c, r): &(u16, u16)| {
+        c.checked_add(w).is_some_and(|e| e <= screen.right()) && r.checked_add(h).is_some_and(|e| e <= screen.bottom()) && !Rect::new(c, r, w, h).intersects(over)
+    };
+    // A place that leaves the other disks in view is better than the first place that fits.
+    let clear = |&(c, r): &(u16, u16)| fits(&(c, r)) && !others.iter().any(|o| Rect::new(c, r, w, h).intersects(*o));
+    let Some(&(col, row)) = candidates.iter().find(|c| clear(c)).or_else(|| candidates.iter().find(|c| fits(c))) else { return };
+    let inner = overlay(cv, Rect::new(col, row, w, h));
+    cv.clip = inner;
+    for (i, line) in lines.iter().enumerate() {
+        if i == 0 {
+            cv.put_fit(inner.col, inner.row, inner.cols, &d.mount, cv.bold(t.fg));
+        } else {
+            cv.segs(inner.col, inner.row + i as u16, line);
+        }
+    }
 }
 
 /// Draws a lifted card over `r`, removing text and hit areas below it. Returns the text area.

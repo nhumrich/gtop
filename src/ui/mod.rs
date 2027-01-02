@@ -84,6 +84,17 @@ pub fn render(snap: &Snapshot, state: &State, size: (u16, u16), cell: (u32, u32)
         Mode::Confirm { pid, name, force, .. } => panels::confirm(&mut cv, screen, *pid, name, *force),
         _ => {}
     }
+    if let (Some(mount), Mode::Normal | Mode::Filter) = (&state.hover, &state.mode) {
+        let shown = snap.disks.iter().position(|d| &d.mount == mount).and_then(|i| {
+            let (area, _) = cv.hits.iter().rev().find(|(_, h)| *h == Hit::Disk(i))?;
+            Some((i, *area))
+        });
+        // The box never covers the hovered disk, so its hit stays and the same cell still resolves to it.
+        if let Some((i, area)) = shown {
+            let others: Vec<Rect> = cv.hits.iter().filter(|(r, h)| matches!(h, Hit::Disk(_)) && *r != area).map(|(r, _)| *r).collect();
+            panels::disk_tip(&mut cv, screen, area, &others, &snap.disks[i]);
+        }
+    }
     Scene { pixmap: cv.pm, text: cv.runs, hits: cv.hits, cols, rows, cell, table_rows }
 }
 
@@ -637,6 +648,123 @@ mod tests {
         let (snap, open) = with_pane(false);
         let s = render(&snap, &open, (80, 10), (10, 20), &Theme::new(None, None));
         assert!(s.text.iter().any(|r| r.text.contains("too small")));
+    }
+
+    fn hovering(i: usize, mode: Mode) -> State {
+        let snap = demo::snapshot();
+        let mut state = State::new(1000);
+        state.update(state::Input::Hover(Some(Hit::Disk(i))), &snap);
+        state.mode = mode;
+        state
+    }
+
+    fn busy() -> Snapshot {
+        let mut snap = demo::snapshot();
+        for d in &mut snap.disks {
+            d.read = 1_500_000.0;
+            d.write = 250_000.0;
+        }
+        snap
+    }
+
+    fn tip_rows(s: &Scene) -> Vec<&Run> {
+        s.text.iter().filter(|r| r.text.starts_with("Used ") || r.text.starts_with("Avail ") || r.text.starts_with("Read ")).collect()
+    }
+
+    fn disk_area(s: &Scene, i: usize) -> Option<Rect> {
+        s.hits.iter().rev().find(|(_, h)| *h == Hit::Disk(i)).map(|(r, _)| *r)
+    }
+
+    #[test]
+    fn hovered_disk_shows_size_free_percent_and_rates() {
+        let snap = busy();
+        let theme = Theme::new(None, None);
+        let state = hovering(0, Mode::Normal);
+        let s = render(&snap, &state, (160, 45), (10, 20), &theme);
+        let text: Vec<&str> = s.text.iter().map(|r| r.text.as_str()).collect();
+        for want in ["Used   ", "412 GiB / 931 GiB", "44%", "Avail  ", "519 GiB", "Read ", "1.43 MiB/s", "  Write ", "244 KiB/s"] {
+            assert!(text.contains(&want), "{want:?} in {text:?}");
+        }
+        let plain = render(&snap, &State::new(1000), (160, 45), (10, 20), &theme);
+        assert!(tip_rows(&plain).is_empty(), "no hover, no box");
+    }
+
+    #[test]
+    fn the_box_never_covers_the_hovered_disk_and_the_same_cell_resolves_to_it() {
+        let snap = busy();
+        let theme = Theme::new(None, None);
+        for size in [(160, 45), (200, 60), (120, 35), (80, 24)] {
+            let plain = render(&snap, &State::new(1000), size, (10, 20), &theme);
+            for i in 0..snap.disks.len() {
+                let Some(area) = disk_area(&plain, i) else { continue };
+                let s = render(&snap, &hovering(i, Mode::Normal), size, (10, 20), &theme);
+                for col in area.col..area.right() {
+                    for row in area.row..area.bottom() {
+                        assert_eq!(s.hit_at(col, row), plain.hit_at(col, row), "{size:?} disk {i} at {col},{row}");
+                    }
+                }
+                let rows = tip_rows(&s);
+                for r in rows {
+                    assert!(!Rect::new(r.col, r.row, r.width(), 1).intersects(area), "{size:?} disk {i}: box text over the disk");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_screen_shows_a_box_for_every_shown_disk() {
+        let snap = busy();
+        let theme = Theme::new(None, None);
+        let plain = render(&snap, &State::new(1000), (160, 45), (10, 20), &theme);
+        for i in 0..snap.disks.len() {
+            assert!(disk_area(&plain, i).is_some(), "disk {i} has a hit area");
+            let s = render(&snap, &hovering(i, Mode::Normal), (160, 45), (10, 20), &theme);
+            assert!(!tip_rows(&s).is_empty(), "disk {i} box");
+        }
+    }
+
+    #[test]
+    fn no_box_over_help_or_the_kill_prompt_or_for_a_gone_disk() {
+        let snap = busy();
+        let theme = Theme::new(None, None);
+        for mode in [Mode::Help, Mode::Confirm { pid: 1, start: 0, name: "x".into(), force: false }] {
+            let s = render(&snap, &hovering(0, mode), (160, 45), (10, 20), &theme);
+            assert!(tip_rows(&s).iter().all(|r| !r.text.starts_with("Avail")), "no box under a prompt");
+        }
+        let mut state = State::new(1000);
+        state.hover = Some("/gone".into());
+        let s = render(&snap, &state, (160, 45), (10, 20), &theme);
+        assert!(tip_rows(&s).is_empty());
+        let mut few = snap.clone();
+        few.disks.truncate(1);
+        let s = render(&few, &hovering(0, Mode::Normal), (160, 45), (10, 20), &theme);
+        assert!(!tip_rows(&s).is_empty());
+    }
+
+    #[test]
+    fn hovered_disks_render_clean_at_many_sizes_and_in_both_themes() {
+        let snap = busy();
+        let themes = [Theme::new(None, None), Theme::new(Some(theme::Rgb(255, 255, 255)), Some(theme::Rgb(20, 20, 20)))];
+        for theme in &themes {
+            for i in 0..snap.disks.len() {
+                for (cols, rows) in [(1, 1), (5, 3), (20, 8), (30, 10), (57, 30), (80, 24), (120, 35), (160, 45), (200, 60)] {
+                    let s = render(&snap, &hovering(i, Mode::Normal), (cols, rows), (10, 20), theme);
+                    check_text(&s);
+                    if let Some(area) = disk_area(&s, i) {
+                        assert!(area.right() <= cols && area.bottom() <= rows);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hostile_mount_name_stays_clean_in_the_box() {
+        let mut snap = busy();
+        snap.disks[0].mount = "/mnt/evil\x1b[31m\nname".into();
+        let mut state = State::new(1000);
+        state.update(state::Input::Hover(Some(Hit::Disk(0))), &snap);
+        check_text(&render(&snap, &state, (160, 45), (10, 20), &Theme::new(None, None)));
     }
 
     #[test]

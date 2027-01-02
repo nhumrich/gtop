@@ -51,6 +51,8 @@ pub struct Pane {
 pub enum Hit {
     Header(SortKey),
     Row(u32),
+    /// Index in `Snapshot::disks` at the time of drawing.
+    Disk(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +73,8 @@ pub enum Input {
     /// Positive scrolls down.
     Wheel(i32),
     Click(Hit),
+    /// The pointer is over this, or over nothing (or left the window) when `None`.
+    Hover(Option<Hit>),
     /// A new sample arrived: reconcile selection and scroll.
     Tick,
 }
@@ -120,6 +124,8 @@ pub struct State {
     pub boxes: bool,
     /// The card is big enough for boxes. Set from the same size check the drawing uses.
     boxes_room: bool,
+    /// Mount of the hovered disk. A name, not an index, so a changed disk list cannot move it to another disk.
+    pub hover: Option<String>,
     /// Rank CPU by a smoothed value, so rows do not jump at every sample.
     pub cpu_lazy: bool,
     /// Smoothed CPU by pid, with the start time that says which process it belongs to.
@@ -155,6 +161,7 @@ impl State {
             tree: false,
             boxes: false,
             boxes_room: true,
+            hover: None,
             cpu_lazy: true,
             smooth: HashMap::new(),
             trail: HashMap::new(),
@@ -329,6 +336,13 @@ impl State {
     }
 
     pub fn update(&mut self, input: Input, snap: &Snapshot) -> Action {
+        if let Input::Hover(over) = input {
+            self.hover = match (over, &self.mode) {
+                (Some(Hit::Disk(i)), Mode::Normal | Mode::Filter) => snap.disks.get(i).map(|d| d.mount.clone()),
+                _ => None,
+            };
+            return Action::None;
+        }
         let tick = input == Input::Tick;
         let action = match self.mode.clone() {
             Mode::Normal => self.normal(input, snap),
@@ -488,6 +502,7 @@ impl State {
                 self.ensure_visible(snap);
             }
             Input::Click(Hit::Header(key)) => self.sort_by(key),
+            Input::Click(Hit::Disk(_)) => {}
             Input::Char('c') => self.sort_by_key(SortKey::Cpu),
             Input::Char('C') => {
                 self.cpu_lazy = !self.cpu_lazy;
@@ -1685,5 +1700,40 @@ mod tests {
         st.smooth_cpu(&new, 1.0);
         assert_eq!(trail_of(&st, &new, 1), [2.0]);
         assert_eq!(st.trail_len(), 1, "pid 2 is gone");
+    }
+
+    #[test]
+    fn hover_names_the_disk_and_clears() {
+        let s = crate::ui::demo::snapshot();
+        let mut st = State::new(1000);
+        st.update(Input::Hover(Some(Hit::Disk(1))), &s);
+        assert_eq!(st.hover.as_deref(), Some(&*s.disks[1].mount));
+        st.update(Input::Hover(Some(Hit::Row(1))), &s);
+        assert_eq!(st.hover, None, "a row is not a disk");
+        st.update(Input::Hover(Some(Hit::Disk(0))), &s);
+        st.update(Input::Hover(None), &s);
+        assert_eq!(st.hover, None);
+        st.update(Input::Hover(Some(Hit::Disk(999))), &s);
+        assert_eq!(st.hover, None, "a stale index shows nothing");
+    }
+
+    #[test]
+    fn hover_is_off_under_a_prompt_and_does_not_close_help() {
+        let s = crate::ui::demo::snapshot();
+        let mut st = State::new(1000);
+        st.update(Input::Char('?'), &s);
+        st.update(Input::Hover(Some(Hit::Disk(0))), &s);
+        assert_eq!(st.hover, None);
+        assert_eq!(st.mode, Mode::Help, "a mouse move does not close help");
+    }
+
+    #[test]
+    fn a_click_on_a_disk_does_nothing() {
+        let s = crate::ui::demo::snapshot();
+        let mut st = State::new(1000);
+        st.update(Input::Tick, &s);
+        let (sel, sort) = (st.selected, st.sort);
+        assert_eq!(st.update(Input::Click(Hit::Disk(0)), &s), Action::None);
+        assert_eq!((st.selected, st.sort), (sel, sort));
     }
 }

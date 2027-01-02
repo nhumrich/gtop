@@ -49,6 +49,7 @@ Or build it from source:
 | Mouse wheel | Scroll the list |
 | Click a row | Select the process |
 | Click a header | Sort by that column. Click again to reverse. |
+| Hover a disk | Show its full mount name, used and total size, space available to users, percent used, and read and write rates. |
 | Left Right | Sort by the previous or next column (PID, NAME, COMMAND, USER, THR, CPU, MEM). Hidden columns are skipped. THR shows when the window is 120 columns or wider. |
 | c m p n | Sort by CPU, memory, PID or name. `c` sorts CPU in the mode you used last. In the boxes, `c` and `m` also change what the box size shows. `p` and `n` do nothing there. |
 | C | Sort by CPU and switch between lazy and direct. Lazy ranks by a CPU average with a 10 s time constant, so rows do not jump at each sample. Direct ranks by the current value. The CPU column always shows the current value. The title shows the mode while CPU is the sort. |
