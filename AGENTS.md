@@ -19,6 +19,8 @@ The app needs an interactive terminal, so `cargo run` fails in a tool shell. To 
     cargo run --release -- --demo --size 160x45 --snapshot /tmp/f.svg </dev/null
     rsvg-convert /tmp/f.svg -o /tmp/f.png
 
+To make the README screenshots again, run `scripts/screenshots.sh`. It needs `rsvg-convert` and Python with Pillow, and it writes `assets/*.png` from the clean demo data.
+
 Add `--tree`, `--boxes`, `--heatmap`, `--per-core` or `--details` to choose the view. Without `--demo` the snapshot shows the real processes of this machine, so do not publish it.
 
 ## Architecture

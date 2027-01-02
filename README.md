@@ -6,13 +6,14 @@ otop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result
 
 ![otop with the process list](assets/list.png)
 
-The detail pane shows more about one process:
+The list shows a small CPU graph on each row. Press `Enter` for details, `t` for the tree, `b` for boxes.
 
-![otop with the detail pane open](assets/details.png)
-
-The tree shows which process started which:
-
-![otop with the process tree](assets/tree.png)
+| | |
+|---|---|
+| ![otop with the detail pane open](assets/details.png)<br>The detail pane shows more about one process. | ![otop with the process tree](assets/tree.png)<br>The tree shows which process started which. Fold a branch with `[`. |
+| ![otop with boxes sized by CPU](assets/boxes-cpu.png)<br>Boxes by CPU: one box for each program. | ![otop with boxes sized by memory](assets/boxes-memory.png)<br>Boxes by memory. |
+| ![otop with the CPU card as a heatmap](assets/heatmap.png)<br>The heatmap shows every core over time. | ![otop with the mouse over a disk](assets/hover.png)<br>Move the mouse over a disk to see its size and speed. |
+| ![otop on a light background](assets/light.png)<br>otop takes its colours from the terminal, light or dark. | |
 
 ## Requirements
 

@@ -120,7 +120,7 @@ mod tests {
 
     /// A snapshot and a state that has seen `CPU_TRAIL` samples of it, so rows have a CPU history.
     fn with_history() -> (Snapshot, State) {
-        let mut demo = demo::Demo::new();
+        let mut demo = demo::Demo::hostile();
         let mut state = State::new(1000);
         let mut snap = demo.snap.clone();
         for _ in 0..state::CPU_TRAIL {
@@ -162,7 +162,7 @@ mod tests {
 
     /// A state with the first row open in the pane, and a snapshot that has it.
     fn with_pane(exited: bool) -> (Snapshot, State) {
-        let demo = demo::Demo::new();
+        let demo = demo::Demo::hostile();
         let snap = demo.snap.clone();
         let mut state = State::new(1000);
         state.update(state::Input::Enter, &snap);
@@ -630,7 +630,7 @@ mod tests {
             assert!(all.iter().any(|t| t.contains(word)), "{word} missing");
         }
         // A root-owned process hides its io and cwd.
-        let demo = demo::Demo::new();
+        let demo = demo::Demo::hostile();
         let hidden = demo.snap.processes.iter().find(|p| p.user == "root").expect("root process").pid;
         let mut state = State::new(1000);
         state.update(state::Input::Click(Hit::Row(hidden)), &snap);
@@ -822,6 +822,71 @@ mod tests {
     fn pixmap_matches_cell_grid() {
         let s = scene(37, 11, &State::new(1000));
         assert_eq!((s.pixmap.width(), s.pixmap.height()), (370, 220));
+    }
+
+    /// Writes the README scenes as SVG into the folder named by `OTOP_SHOTS`.
+    /// Run with `OTOP_SHOTS=/some/dir cargo test --release readme_screenshots -- --ignored`.
+    #[test]
+    #[ignore]
+    fn readme_screenshots() {
+        let dir = std::env::var("OTOP_SHOTS").expect("set OTOP_SHOTS to the folder for the SVG files");
+        let dark = Theme::new(None, None);
+        let light = Theme::new(Some(theme::Rgb(250, 250, 247)), Some(theme::Rgb(36, 40, 46)));
+        let mut demo = demo::Demo::new();
+        let mut snap = demo.snap.clone();
+        let mut hist = State::new(1000);
+        for _ in 0..state::CPU_TRAIL {
+            snap = demo.sample().clone();
+            hist.smooth_cpu(&snap, 1.0);
+        }
+        let size = (160u16, 45u16);
+        let keys = |keys: &str| {
+            let mut s = hist.clone();
+            for k in keys.chars() {
+                s.update(state::Input::Char(k), &snap);
+            }
+            s
+        };
+        // Fold the system daemons, so the tree reaches the terminal, cargo and rustc.
+        let mut tree = keys("t");
+        for pid in [830, 790, 801, 880, 3090, 2100, 2405, 2600] {
+            tree.selected = Some(pid);
+            tree.update(state::Input::Char('['), &snap);
+        }
+        tree.selected = Some(2155);
+        tree.scroll = 10;
+        let mut details = hist.clone();
+        details.selected = Some(2155);
+        details.update(state::Input::Enter, &snap);
+        let pid = details.pane.as_ref().map(|p| p.pid).expect("pane");
+        details.set_details(pid, demo.details(pid));
+        let mut hover = hist.clone();
+        hover.update(state::Input::Hover(Some(Hit::Disk(1))), &snap);
+        let mut busy = snap.clone();
+        for d in &mut busy.disks {
+            d.read = 1_500_000.0;
+            d.write = 250_000.0;
+        }
+        let scenes = [
+            ("list", &dark, hist.clone()),
+            ("details", &dark, details),
+            ("tree", &dark, tree),
+            ("boxes-cpu", &dark, keys("bc")),
+            ("boxes-memory", &dark, keys("b")),
+            ("heatmap", &dark, keys("h")),
+            ("hover", &dark, hover),
+            ("light", &light, hist.clone()),
+        ];
+        for (name, theme, mut state) in scenes {
+            let snap = if name == "hover" { &busy } else { &snap };
+            let fit = table_fit(size.0, size.1, snap, state.pane.is_some());
+            state.set_boxes_room(fit.boxes);
+            state.set_page(fit.page);
+            state.set_columns(fit.sorts);
+            let scene = render(snap, &state, size, (20, 40), theme);
+            let svg = svg::to_svg(&scene, theme).expect("svg");
+            std::fs::write(format!("{dir}/{name}.svg"), svg).expect("write svg");
+        }
     }
 
     /// Run with `cargo test --release -- --ignored --nocapture`.
