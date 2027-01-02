@@ -455,13 +455,11 @@ impl State {
     }
 
     /// Keys that act on a process or the list do nothing while boxes show, because no row is on screen.
-    /// `c`, `C` and `m` still work: the sort picks what the boxes show.
+    /// The sort keys `c`, `C`, `m` and the left and right arrows still work: the sort picks what the boxes show.
     fn acts_on_rows(input: &Input) -> bool {
         matches!(
             input,
             Input::Enter
-                | Input::Left
-                | Input::Right
                 | Input::Up
                 | Input::Down
                 | Input::PageUp
@@ -482,6 +480,9 @@ impl State {
             Input::Esc if self.pane.is_some() && !self.boxes_shown() => self.pane = None,
             Input::Ctrl('c') | Input::Esc | Input::Char('q') => return Action::Quit,
             Input::Enter => self.toggle_pane(snap),
+            Input::Left | Input::Right if self.boxes_shown() => {
+                self.sort_by_key(if self.sort == SortKey::Cpu { SortKey::Mem } else { SortKey::Cpu });
+            }
             Input::Left => self.cycle_sort(-1),
             Input::Right => self.cycle_sort(1),
             Input::Char('j') | Input::Down => self.move_by(snap, 1),
@@ -1192,8 +1193,6 @@ mod tests {
             Input::Char('k'),
             Input::PageDown,
             Input::End,
-            Input::Left,
-            Input::Right,
             Input::Char('p'),
             Input::Char('n'),
             Input::Char('['),
@@ -1206,6 +1205,22 @@ mod tests {
         }
         assert_eq!((st.sort, st.desc, st.selected, st.pane.is_none()), (sort, desc, sel, true));
         assert!(st.boxes_shown());
+    }
+
+    #[test]
+    fn arrows_switch_the_size_of_the_boxes() {
+        let s = five();
+        for key in [Input::Left, Input::Right] {
+            let mut st = boxed();
+            st.update(key.clone(), &s);
+            assert!(st.boxes_shown() && st.sort == SortKey::Cpu && st.desc, "{key:?}");
+            st.update(key.clone(), &s);
+            assert!(st.boxes_shown() && st.sort == SortKey::Mem && st.desc, "{key:?}");
+            // Every sort but CPU shows memory, so the first press must show CPU.
+            st.sort = SortKey::Name;
+            st.update(key.clone(), &s);
+            assert_eq!(st.sort, SortKey::Cpu, "{key:?}");
+        }
     }
 
     #[test]
