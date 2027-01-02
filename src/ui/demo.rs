@@ -128,7 +128,10 @@ impl Demo {
         s.host.load = [f64::from(cpu / 100.0 * 14.0), f64::from(cpu / 100.0 * 12.0), 7.9];
         for (i, p) in s.processes.iter_mut().enumerate() {
             let w = wave(t, 7.0 + i as f32, i as f32 * 1.7);
-            p.cpu = (BASE_CPU[i % BASE_CPU.len()] * (0.5 + w) + noise(&mut self.rng, 0.4)).clamp(0.0, 100.0);
+            let base = BASE_CPU[i % BASE_CPU.len()];
+            // A fast burst on top of the slow drift, so the row graphs show shapes within 16 samples.
+            let burst = wave(t, 0.9 + (i % 5) as f32 * 0.5, i as f32 * 2.1).powi(3);
+            p.cpu = (base * (0.5 + w) + base * 1.6 * burst + noise(&mut self.rng, 0.4)).clamp(0.0, 100.0);
         }
     }
 }

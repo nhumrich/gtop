@@ -705,6 +705,8 @@ fn disk_one_row(cv: &mut Canvas, c: Rect, row: u16, d: &Disk) {
 
 /// Fits 9999.9, so a process on 24 cores can show 2400.0.
 const CPU_VALUE: u16 = 6;
+/// Smallest peak, in CPU% as shown, that a row graph scales to.
+const TRAIL_FLOOR: f32 = 10.0;
 /// Narrowest table text width that shows THR and still leaves NAME and COMMAND good room.
 /// A 120-column window gives the table 114.
 const THREADS_MIN_WIDTH: u16 = 114;
@@ -874,7 +876,9 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
                     if col.width > CPU_VALUE + 8 {
                         let level = share.min(100.0);
                         let track = if hi { t.track_hi } else { t.track };
-                        cv.bar_on(x + CPU_VALUE + 1, row, 8, 0.26, level / 100.0, t.level(level, t.cpu), 0.0, track);
+                        let shown: Vec<f32> = state.cpu_trail(p).iter().map(|v| v * scale).collect();
+                        let top = draw::trail_scale(&shown, TRAIL_FLOOR);
+                        cv.trail(x + CPU_VALUE + 1, row, 8, &shown, top, t.level(level, t.cpu), track);
                     }
                 }
                 SortKey::Mem => {

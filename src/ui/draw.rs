@@ -128,6 +128,13 @@ pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     b.finish()
 }
 
+/// Value at full height of a row graph: the window peak, but never below `floor`.
+/// The floor keeps idle noise flat, so a row at 0.1% does not draw the same tall shape as one at 90%.
+pub fn trail_scale(vals: &[f32], floor: f32) -> f32 {
+    let floor = if floor.is_finite() && floor > 0.0 { floor } else { f32::MIN_POSITIVE };
+    vals.iter().copied().filter(|v| v.is_finite()).fold(floor, f32::max)
+}
+
 /// Which side of the baseline a graph grows to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Grow {
@@ -334,6 +341,28 @@ impl Canvas {
         }
         let stroke = Stroke { width: 1.75 * self.s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
         self.pm.stroke_path(&line, &paint(c, 1.0), &stroke, Transform::identity(), None);
+    }
+
+    /// A small history graph in one cell row, `cols` wide, newest sample at the right.
+    /// `vals` are in the unit of `top`, the value at full height. A quiet line in `base` always shows,
+    /// so a row with no history or no load is not blank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trail(&mut self, col: u16, row: u16, cols: u16, vals: &[f32], top: f32, c: Rgb, base: Rgb) {
+        if cols == 0 || row >= self.rows {
+            return;
+        }
+        let (x, y) = self.px(col, row);
+        let w = f32::from(cols) * self.cw;
+        let top = if top.is_finite() && top > 0.0 { top } else { f32::MIN_POSITIVE };
+        let gap = (self.ch * 0.15).round();
+        let h = self.ch - 2.0 * gap;
+        let line = self.s.max(1.0).round();
+        let by = y + gap + h - line;
+        self.fill_rrect(x, by, w, line, 0.0, base, 1.0);
+        let norm: Vec<f32> = vals.iter().map(|v| if v.is_finite() { (v / top).clamp(0.0, 1.0) } else { 0.0 }).collect();
+        // The round stroke ends would overhang the box by half the line width.
+        let inset = 1.5 * self.s;
+        self.graph(x, y + gap, w - inset, h, &norm, c, Grow::Up);
     }
 
     /// One strip per series, first series on top, newest sample at the right edge.
@@ -751,5 +780,91 @@ mod tests {
         cv.heatmap(-50.0, -50.0, 500.0, 500.0, &[series(&[f32::NAN, 1e9])]);
         cv.heatmap(0.0, 0.0, 10.0, 10.0, &[]);
         cv.heatmap(0.0, 0.0, 10.0, 10.0, &[Series::default()]);
+    }
+
+    /// Counts the pixels that differ from the background inside and outside a pixel box.
+    fn painted(cv: &Canvas, bg: Rgb, x0: u32, y0: u32, x1: u32, y1: u32) -> (usize, usize) {
+        let (mut inside, mut outside) = (0, 0);
+        for y in 0..cv.pm.height() {
+            for x in 0..cv.pm.width() {
+                if px(cv, x, y) != bg {
+                    if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                        inside += 1;
+                    } else {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+        (inside, outside)
+    }
+
+    #[test]
+    fn trail_scale_uses_the_peak_but_never_less_than_the_floor() {
+        assert_eq!(trail_scale(&[1.0, 4.0, 2.0], 10.0), 10.0, "idle noise stays under the floor");
+        assert_eq!(trail_scale(&[1.0, 40.0, 2.0], 10.0), 40.0);
+        assert_eq!(trail_scale(&[], 10.0), 10.0);
+        assert_eq!(trail_scale(&[f32::NAN, f32::INFINITY, 3.0], 10.0), 10.0);
+        assert!(trail_scale(&[1.0], 0.0) > 0.0, "a zero floor cannot divide by zero");
+    }
+
+    #[test]
+    fn trail_stays_inside_its_row_with_space_above_and_below() {
+        for (cell, dark) in [((10u32, 20u32), true), ((20, 40), true), ((10, 20), false), ((8, 14), false)] {
+            let t = if dark { Theme::new(None, None) } else { Theme::new(Some(Rgb(255, 255, 255)), Some(Rgb(0x1f, 0x23, 0x28))) };
+            let mut cv = Canvas::new(20, 5, cell, &t);
+            let (col, row, cols) = (4u16, 2u16, 8u16);
+            let vals: Vec<f32> = (0..16).map(|i| if i % 2 == 0 { 100.0 } else { 0.0 }).collect();
+            cv.trail(col, row, cols, &vals, 100.0, t.cpu, t.track);
+            let (x0, x1) = (u32::from(col) * cell.0, u32::from(col + cols) * cell.0);
+            let (y0, y1) = (u32::from(row) * cell.1, u32::from(row + 1) * cell.1);
+            let margin = (cell.1 / 10).max(1);
+            let (inside, outside) = painted(&cv, t.bg, x0, y0 + margin, x1, y1 - margin);
+            assert!(inside > 20, "{cell:?}: the trail draws something");
+            assert_eq!(outside, 0, "{cell:?}: nothing leaves the row box or its vertical margin");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_idle_trail_still_shows_a_quiet_base_line() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(20, 3, (10, 20), &t);
+        cv.trail(2, 1, 8, &[], 10.0, t.cpu, t.track);
+        let (inside, outside) = painted(&cv, t.bg, 20, 20, 100, 40);
+        assert!(inside >= 40 && outside == 0, "{inside} {outside}");
+        let mut cv = Canvas::new(20, 3, (10, 20), &t);
+        cv.trail(2, 1, 8, &[0.0; 16], 10.0, t.cpu, t.track);
+        let under = |cv: &Canvas| (20..100).filter(|x| (20..40).any(|y| px(cv, *x, y) == t.track)).count();
+        assert!(under(&cv) > 60, "base line in the track colour");
+    }
+
+    #[test]
+    fn a_taller_peak_draws_higher_and_the_newest_sample_is_at_the_right() {
+        let t = Theme::new(None, None);
+        let top_of = |vals: &[f32]| {
+            let mut cv = Canvas::new(20, 3, (10, 20), &t);
+            cv.trail(2, 1, 8, vals, 100.0, t.cpu, t.track);
+            (0..100).filter(|x| *x >= 20).find_map(|x| (20..40).find(|y| px(&cv, x, *y) == t.cpu).map(|y| (x, y)))
+        };
+        let low = top_of(&[20.0; 16]).expect("drawn");
+        let high = top_of(&[90.0; 16]).expect("drawn");
+        assert!(high.1 < low.1, "{high:?} vs {low:?}");
+        let mut cv = Canvas::new(20, 3, (10, 20), &t);
+        let mut rising = vec![0.0; 15];
+        rising.push(100.0);
+        cv.trail(2, 1, 8, &rising, 100.0, t.cpu, t.track);
+        let right = (80..100).any(|x| (20..30).any(|y| px(&cv, x, y) == t.cpu));
+        let left = (20..60).any(|x| (20..30).any(|y| px(&cv, x, y) == t.cpu));
+        assert!(right && !left, "a late spike stays on the right");
+    }
+
+    #[test]
+    fn trail_handles_degenerate_input() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(10, 3, (10, 20), &t);
+        cv.trail(0, 0, 0, &[1.0], 10.0, t.cpu, t.track);
+        cv.trail(0, 9, 8, &[1.0], 10.0, t.cpu, t.track);
+        cv.trail(0, 0, 8, &[f32::NAN, -1.0, 1e30], 0.0, t.cpu, t.track);
+        cv.trail(0, 0, 8, &[1.0], f32::NAN, t.cpu, t.track);
     }
 }

@@ -107,6 +107,48 @@ mod tests {
         }
     }
 
+    /// A snapshot and a state that has seen `CPU_TRAIL` samples of it, so rows have a CPU history.
+    fn with_history() -> (Snapshot, State) {
+        let mut demo = demo::Demo::new();
+        let mut state = State::new(1000);
+        let mut snap = demo.snap.clone();
+        for _ in 0..state::CPU_TRAIL {
+            snap = demo.sample().clone();
+            state.smooth_cpu(&snap, 1.0);
+        }
+        (snap, state)
+    }
+
+    #[test]
+    fn row_graphs_replace_the_bars_without_moving_any_text() {
+        let (snap, hist) = with_history();
+        let theme = Theme::new(None, None);
+        let fresh = State::new(1000);
+        for size in [(160, 45), (200, 60), (80, 24)] {
+            let (a, b) = (render(&snap, &hist, size, (10, 20), &theme), render(&snap, &fresh, size, (10, 20), &theme));
+            let texts = |s: &Scene| s.text.iter().map(|r| (r.col, r.row, r.text.clone())).collect::<Vec<_>>();
+            assert_eq!(texts(&a), texts(&b), "{size:?}: same text and columns");
+            assert!(a.pixmap.data() != b.pixmap.data(), "{size:?}: history changes the pixels");
+            assert_eq!(a.hits.len(), b.hits.len());
+        }
+        let narrow = render(&snap, &hist, (57, 30), (10, 20), &theme);
+        let plain = render(&snap, &fresh, (57, 30), (10, 20), &theme);
+        assert_eq!(narrow.pixmap.data(), plain.pixmap.data(), "no CPU graph column below the bar width");
+    }
+
+    #[test]
+    fn a_selected_row_keeps_its_graph_and_it_follows_the_tree() {
+        let (snap, mut state) = with_history();
+        let theme = Theme::new(None, None);
+        let base = render(&snap, &state, (160, 45), (10, 20), &theme);
+        state.update(state::Input::Down, &snap);
+        let picked = render(&snap, &state, (160, 45), (10, 20), &theme);
+        assert!(base.pixmap.data() != picked.pixmap.data());
+        state.update(state::Input::Char('t'), &snap);
+        let tree = render(&snap, &state, (160, 45), (10, 20), &theme);
+        assert!(tree.table_rows > 0 && tree.pixmap.data() != base.pixmap.data());
+    }
+
     /// A state with the first row open in the pane, and a snapshot that has it.
     fn with_pane(exited: bool) -> (Snapshot, State) {
         let demo = demo::Demo::new();
@@ -140,6 +182,12 @@ mod tests {
         }
         let mut heat = State::new(1000);
         heat.update(state::Input::Char('h'), &snap);
+        let (hsnap, hist) = with_history();
+        let mut hist_tree = hist.clone();
+        let mut hist_core = hist.clone();
+        hist_tree.update(state::Input::Char('t'), &hsnap);
+        hist_core.update(state::Input::Char('['), &hsnap);
+        hist_core.update(state::Input::Char('c'), &hsnap);
         let mut few = snap.clone();
         few.cpu.push_cores(vec![1.0; 200]);
         let theme = Theme::new(None, None);
@@ -151,6 +199,9 @@ mod tests {
                 check_text(&scene(cols, rows, &plain));
                 for state in [&open, &gone, &tree, &tree_core, &boxed, &boxed_filter] {
                     check_text(&render(&snap, state, (cols, rows), (10, 20), &theme));
+                }
+                for state in [&hist, &hist_tree, &hist_core] {
+                    check_text(&render(&hsnap, state, (cols, rows), (10, 20), &theme));
                 }
                 check_text(&render(&snap, &heat, (cols, rows), (10, 20), &theme));
                 check_text(&render(&few, &heat, (cols, rows), (10, 20), &theme));
@@ -456,8 +507,11 @@ mod tests {
         assert_eq!(pid_fg(sel), theme.dim_hi);
         assert_eq!(pid_fg(other), theme.dim);
         let has = |pid: u32, c: theme::Rgb| {
-            let y = u32::from(row_of(pid)) * 20 + 10;
-            (0..u32::from(s.cols - 6) * 10).any(|x| s.pixmap.pixel(x, y).is_some_and(|p| (p.red(), p.green(), p.blue()) == (c.0, c.1, c.2)))
+            let top = u32::from(row_of(pid)) * 20;
+            // The row graph keeps its base line low in the cell, so look at every pixel line of the row.
+            (top..top + 20).any(|y| {
+                (0..u32::from(s.cols - 6) * 10).any(|x| s.pixmap.pixel(x, y).is_some_and(|p| (p.red(), p.green(), p.blue()) == (c.0, c.1, c.2)))
+            })
         };
         assert!(has(sel, theme.track_hi) && !has(sel, theme.track));
         assert!(has(other, theme.track) && !has(other, theme.track_hi));
@@ -606,6 +660,11 @@ mod tests {
             let mut state = State::new(1000);
             state.tree = tree;
             state.per_core = per_core;
+            let start = std::time::Instant::now();
+            for _ in 0..state::CPU_TRAIL {
+                state.smooth_cpu(&snap, 1.0);
+            }
+            println!("1000 procs, {label}: smooth_cpu {:?}", start.elapsed() / state::CPU_TRAIL as u32);
             let start = std::time::Instant::now();
             for _ in 0..n {
                 std::hint::black_box(render(&snap, &state, (160, 45), (10, 20), &theme));

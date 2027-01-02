@@ -11,6 +11,8 @@ const FILTER_MAX: usize = 64;
 const WHEEL_LINES: i32 = 3;
 /// Time constant of the lazy CPU average.
 const CPU_SMOOTHING_SECS: f32 = 10.0;
+/// Samples of CPU history per process: the row graph is 8 cells wide, two samples per cell.
+pub const CPU_TRAIL: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -122,6 +124,8 @@ pub struct State {
     pub cpu_lazy: bool,
     /// Smoothed CPU by pid, with the start time that says which process it belongs to.
     smooth: HashMap<u32, (u64, f32)>,
+    /// Recent CPU readings by pid, oldest first, with the start time that says which process they belong to.
+    trail: HashMap<u32, (u64, Vec<f32>)>,
     /// Show process CPU as a share of one core, so it can pass 100.
     pub per_core: bool,
     /// Draw the CPU card as a per-core heatmap.
@@ -153,6 +157,7 @@ impl State {
             boxes_room: true,
             cpu_lazy: true,
             smooth: HashMap::new(),
+            trail: HashMap::new(),
             per_core: false,
             heatmap: false,
             collapsed: HashMap::new(),
@@ -181,6 +186,16 @@ impl State {
         self.smooth.get(&p.pid).filter(|(start, _)| *start == p.start).map_or(p.cpu, |(_, v)| *v)
     }
 
+    /// Recent CPU readings of the process, oldest first. Empty when it has no history yet.
+    pub fn cpu_trail(&self, p: &Process) -> &[f32] {
+        self.trail.get(&p.pid).filter(|(start, _)| *start == p.start).map_or(&[], |(_, v)| v)
+    }
+
+    #[cfg(test)]
+    fn trail_len(&self) -> usize {
+        self.trail.len()
+    }
+
     #[cfg(test)]
     fn smooth_len(&self) -> usize {
         self.smooth.len()
@@ -199,6 +214,23 @@ impl State {
                     _ => p.cpu,
                 };
                 (p.pid, (p.start, value))
+            })
+            .collect();
+
+        let mut old = std::mem::take(&mut self.trail);
+        self.trail = snap
+            .processes
+            .iter()
+            .map(|p| {
+                let mut values = match old.remove(&p.pid) {
+                    Some((start, v)) if start == p.start => v,
+                    _ => Vec::with_capacity(CPU_TRAIL),
+                };
+                if values.len() == CPU_TRAIL {
+                    values.remove(0);
+                }
+                values.push(p.cpu);
+                (p.pid, (p.start, values))
             })
             .collect();
     }
@@ -1600,5 +1632,47 @@ mod tests {
         st.update(Input::Left, &five());
         assert_eq!(st.sort, SortKey::Cpu);
         assert!(!st.cpu_lazy);
+    }
+
+    fn trail_of(st: &State, s: &Snapshot, pid: u32) -> Vec<f32> {
+        st.cpu_trail(s.processes.iter().find(|p| p.pid == pid).expect("process")).to_vec()
+    }
+
+    #[test]
+    fn cpu_trail_keeps_the_newest_samples_oldest_first_and_is_capped() {
+        let mut st = by_cpu();
+        let mut last = with_cpu(&[(1, 0.0)]);
+        for i in 0..CPU_TRAIL + 5 {
+            last = with_cpu(&[(1, i as f32)]);
+            st.smooth_cpu(&last, 1.0);
+        }
+        let trail = trail_of(&st, &last, 1);
+        assert_eq!(trail.len(), CPU_TRAIL);
+        assert_eq!(trail.last().copied(), Some((CPU_TRAIL + 4) as f32), "newest at the end");
+        assert_eq!(trail[0], 5.0, "the oldest five are gone");
+        assert!(trail.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn cpu_trail_is_empty_before_any_sample_and_for_an_unknown_process() {
+        let st = by_cpu();
+        let s = with_cpu(&[(1, 50.0)]);
+        assert!(st.cpu_trail(&s.processes[0]).is_empty());
+    }
+
+    #[test]
+    fn a_reused_pid_starts_an_empty_trail_and_gone_processes_are_dropped() {
+        let mut st = by_cpu();
+        let mut old = with_cpu(&[(1, 90.0), (2, 5.0)]);
+        old.processes[0].start = 1;
+        st.smooth_cpu(&old, 1.0);
+        st.smooth_cpu(&old, 1.0);
+        assert_eq!(trail_of(&st, &old, 1), [90.0, 90.0]);
+        let mut new = with_cpu(&[(1, 2.0)]);
+        new.processes[0].start = 2;
+        assert!(st.cpu_trail(&new.processes[0]).is_empty(), "the old trail does not belong to the new process");
+        st.smooth_cpu(&new, 1.0);
+        assert_eq!(trail_of(&st, &new, 1), [2.0]);
+        assert_eq!(st.trail_len(), 1, "pid 2 is gone");
     }
 }

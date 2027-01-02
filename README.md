@@ -71,6 +71,10 @@ In the tree, each child sits under its parent and the siblings follow the active
 
 In the boxes, programs too small to read share one "N more" box. Memory that processes share counts once for each process, so a program with many processes can look larger than it is. The boxes are view only: keys that act on a process do nothing there. `t` goes to the tree.
 
+Each process row has a small CPU graph next to the CPU number. It shows the last 16 samples of that process, newest at the right. Each graph scales to the highest value in its own window. A peak below 10% does not fill the graph, so small changes stay flat. The line turns warm when the CPU is high. A new process starts with an empty graph.
+
+The network card shows the total traffic since boot and the peak download and upload rates since otop started. When the card is too narrow, otop drops the peak and keeps the scale label.
+
 The default sort is memory, largest first. The detail pane shows the name, PID, state, user, parent, run time, threads, CPU history, memory, disk rates and totals, working directory, and the full command. A dash means the system hides the value. The pane stays open with an "exited" label when the process ends.
 
 ## Flags

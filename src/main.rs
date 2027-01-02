@@ -186,10 +186,20 @@ fn source(args: &Args) -> Source {
 
 fn write_snapshot(args: &Args, config: &config::Config, path: &str) -> Result<(), String> {
     let mut src = source(args);
-    src.sample();
-    std::thread::sleep(WARM_UP);
-    let snap = src.sample().clone();
     let mut state = initial_state(args, config);
+    let mut snap = src.sample().clone();
+    state.smooth_cpu(&snap, 0.0);
+    // Live CPU needs a real interval. The demo has none, so it takes enough samples to fill the row graphs.
+    if args.demo {
+        for _ in 0..ui::state::CPU_TRAIL {
+            snap = src.sample().clone();
+            state.smooth_cpu(&snap, 1.0);
+        }
+    } else {
+        std::thread::sleep(WARM_UP);
+        snap = src.sample().clone();
+        state.smooth_cpu(&snap, WARM_UP.as_secs_f32());
+    }
     if args.details {
         state.update(Input::Enter, &snap);
         service(&mut src, &mut state);
