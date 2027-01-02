@@ -61,6 +61,7 @@ impl Demo {
     pub fn details(&self, pid: u32) -> Option<Details> {
         let p = self.snap.processes.iter().find(|p| p.pid == pid)?;
         let mine = p.user == "ada";
+        let building = matches!(p.name.as_str(), "cargo" | "rustc" | "cc");
         let t = f64::from(self.t);
         let wobble = 0.5 + 0.5 * (t / 5.0 + f64::from(pid)).sin();
         Some(Details {
@@ -70,13 +71,13 @@ impl Demo {
             state: if p.cpu > 1.0 { "running" } else { "sleeping" }.into(),
             user: p.user.clone(),
             parent: p.parent.and_then(|id| self.snap.processes.iter().find(|q| q.pid == id)).map(|q| (q.pid, q.name.clone())),
-            elapsed_secs: Some(u64::from(pid) * 37 % 400_000 + 90),
-            threads: Some(1 + pid % 40),
+            elapsed_secs: Some(if building { u64::from(pid) % 60 + 40 } else { u64::from(pid) * 37 % 250_000 + 90 }),
+            threads: Some(p.threads),
             memory: p.memory,
             read_rate: mine.then_some(2.4e6 * wobble),
             write_rate: mine.then_some(3.1e5 * wobble),
-            read_total: mine.then_some(u64::from(pid) * 9_000_000),
-            write_total: mine.then_some(u64::from(pid) * 1_100_000),
+            read_total: mine.then_some(u64::from(pid) * 400_000),
+            write_total: mine.then_some(u64::from(pid) * 90_000),
             cwd: mine.then(|| "/home/ada/projects/otop".to_owned()),
             command: p.command.clone(),
         })

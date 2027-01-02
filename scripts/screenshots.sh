@@ -12,6 +12,6 @@ for svg in "$tmp"/*.svg; do
     python3 -I -c '
 import sys
 from PIL import Image
-Image.open(sys.argv[1]).convert("RGB").quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).save(sys.argv[2], optimize=True)
+Image.open(sys.argv[1]).convert("RGB").quantize(256, method=Image.Quantize.MAXCOVERAGE, dither=Image.Dither.NONE).save(sys.argv[2], optimize=True)
 ' "$tmp/$name.png" "assets/$name.png"
 done

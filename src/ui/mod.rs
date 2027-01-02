@@ -835,11 +835,18 @@ mod tests {
         let mut demo = demo::Demo::new();
         let mut snap = demo.snap.clone();
         let mut hist = State::new(1000);
-        for _ in 0..state::CPU_TRAIL {
+        // The pane starts its CPU graph when it opens, so it opens before the samples.
+        let mut details = State::new(1000);
+        details.selected = Some(2155);
+        details.update(state::Input::Enter, &snap);
+        for _ in 0..120 {
             snap = demo.sample().clone();
             hist.smooth_cpu(&snap, 1.0);
+            details.smooth_cpu(&snap, 1.0);
+            details.update(state::Input::Tick, &snap);
         }
-        let size = (160u16, 45u16);
+        // The narrowest size that shows the network peak.
+        let size = (192u16, 54u16);
         let keys = |keys: &str| {
             let mut s = hist.clone();
             for k in keys.chars() {
@@ -855,9 +862,6 @@ mod tests {
         }
         tree.selected = Some(2155);
         tree.scroll = 10;
-        let mut details = hist.clone();
-        details.selected = Some(2155);
-        details.update(state::Input::Enter, &snap);
         let pid = details.pane.as_ref().map(|p| p.pid).expect("pane");
         details.set_details(pid, demo.details(pid));
         let mut hover = hist.clone();
