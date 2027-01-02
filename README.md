@@ -50,12 +50,12 @@ Or build it from source:
 | Click a row | Select the process |
 | Click a header | Sort by that column. Click again to reverse. |
 | Left Right | Sort by the previous or next column (PID, NAME, COMMAND, USER, THR, CPU, MEM). Hidden columns are skipped. THR shows when the window is 120 columns or wider. |
-| c m p n | Sort by CPU, memory, PID or name. `c` sorts CPU in the mode you used last. |
+| c m p n | Sort by CPU, memory, PID or name. `c` sorts CPU in the mode you used last. In the boxes, `c` and `m` also change what the box size shows. `p` and `n` do nothing there. |
 | C | Sort by CPU and switch between lazy and direct. Lazy ranks by a CPU average with a 10 s time constant, so rows do not jump at each sample. Direct ranks by the current value. The CPU column always shows the current value. The title shows the mode while CPU is the sort. |
 | Enter | Open the detail pane for the selected process. Enter on the same process closes it. Enter on another process shows that one. |
 | t | Switch between the list and the process tree |
 | [ ] | In the tree: fold or unfold the selected branch. `[` on a process with no children folds its parent. |
-| b | Switch between the list and the memory boxes: one box per program, sized by the memory of all its processes |
+| b | Switch between the list and the boxes: one box per program. The size is the CPU of all its processes when the sort is CPU, and the memory for every other sort. |
 | h | Switch the CPU card between the graph and a heatmap: one row per core, newest at the right |
 | i | Show process CPU as a share of the whole machine or of one core (can pass 100) |
 | / | Filter. Enter keeps the filter. Esc clears it. |
@@ -69,7 +69,7 @@ Or build it from source:
 
 In the tree, each child sits under its parent and the siblings follow the active sort. A folded branch shows `+N`, the count of hidden processes. Its CPU and MEM are its own values. With a filter, the tree shows the matches and their parents (dimmed). Folds do not hide a match. The CPU column header reads CORE% in per-core mode. The CPU card does not change.
 
-In the boxes, programs too small to read share one "N more" box. Memory that processes share counts once for each process, so a program with many processes can look larger than it is. The boxes are view only: keys that act on a process do nothing there. `t` goes to the tree.
+The card title shows the size: `boxes   memory` or `boxes   cpu`. In CPU mode, a box shows the name, the CPU percent of the program (the sum of its processes, as in the CPU column, with the process count), and its memory. The size uses the lazy CPU average, also when the sort is direct, so boxes do not jump at each sample. `i` changes the percent to a share of one core. Programs that show 0.0 share the "N more" box with programs too small to read. If all programs are idle, the boxes show only that box. In memory mode, programs too small to read share the "N more" box. Memory that processes share counts once for each process, so a program with many processes can look larger than it is. The boxes are view only: keys that act on a process do nothing there, but `c`, `C` and `m` still change the sort. `t` goes to the tree.
 
 Each process row has a small CPU graph next to the CPU number. It shows the last 16 samples of that process, newest at the right. Each graph scales to the highest value in its own window. A peak below 10% does not fill the graph, so small changes stay flat. The line turns warm when the CPU is high. A new process starts with an empty graph.
 
@@ -85,7 +85,7 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 | `--config <file>` | Read settings from this file. An error if the file is missing. |
 | `--demo` | Use fake data. |
 | `--tree` | Start in the process tree. |
-| `--boxes` | Start in the memory boxes. |
+| `--boxes` | Start in the boxes. |
 | `--per-core` | Start with CPU as a share of one core. |
 | `--heatmap` | Start with the CPU card as a heatmap. |
 | `--snapshot <file.svg>` | Write one frame as an SVG file and exit. |
@@ -101,7 +101,7 @@ otop reads `$XDG_CONFIG_HOME/otop/config.toml`. If `XDG_CONFIG_HOME` is not set,
     reverse = false    # true reverses the normal direction of that sort
     interval = 1000    # 250 to 5000, in milliseconds
     tree = false       # start in the process tree
-    boxes = false      # start in the memory boxes
+    boxes = false      # start in the boxes
     per_core = false   # show process CPU as a share of one core
     heatmap = false    # show the CPU card as a heatmap
 
