@@ -120,6 +120,8 @@ The recorder takes one sample each second and keeps the last 10 minutes of:
 - GPU load
 - network download and upload rates
 
+The recorder lets an idle second GPU sleep. For that it reads an idle GPU less often, so it can miss the first seconds of load on it.
+
 It does not record processes or disks. The file is `$XDG_RUNTIME_DIR/otop/history`. It has a fixed size, about 80 KB on a machine with 24 threads. It is in memory, only you can read it, and it is gone when you log out or restart.
 
 With the AUR package, turn the recorder on for your user:

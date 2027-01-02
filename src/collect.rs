@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind,
@@ -52,6 +52,42 @@ struct GpuSource {
     device: PathBuf,
     hwmon_temp: Option<PathBuf>,
     hwmon_power: Option<PathBuf>,
+    rest: GpuRest,
+}
+
+/// Decides when the recorder leaves an idle card alone. Each read of `gpu_busy_percent` restarts the
+/// autosuspend timer of the card, so one read each second would keep it awake for ever.
+#[derive(Default)]
+struct GpuRest {
+    until: Option<Instant>,
+}
+
+impl GpuRest {
+    fn may_read(&mut self, asleep: bool, now: Instant) -> bool {
+        if asleep {
+            // Something else wakes the card later, so there is load to see at once.
+            self.until = None;
+            return false;
+        }
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    /// `pause` is the time to leave the card alone if it is idle, or `None` for a card that cannot sleep.
+    fn after_read(&mut self, busy: u64, pause: Option<Duration>, now: Instant) {
+        self.until = pause.filter(|_| busy == 0).and_then(|pause| now.checked_add(pause));
+    }
+}
+
+impl GpuSource {
+    fn light_usage(&mut self, now: Instant) -> f32 {
+        let status = read_trimmed(&self.device.join("power/runtime_status"));
+        if !self.rest.may_read(status.as_deref() == Some("suspended"), now) {
+            return 0.0;
+        }
+        let busy = read_u64(&self.device.join("gpu_busy_percent")).unwrap_or(0).min(100);
+        self.rest.after_read(busy, gpu_pause(&self.device), now);
+        busy as f32
+    }
 }
 
 fn process_refresh_kind() -> ProcessRefreshKind {
@@ -238,11 +274,7 @@ impl Collector {
     fn sample_gpus(&mut self) {
         for (source, gpu) in self.gpu_sources.iter_mut().zip(self.snap.gpus.iter_mut()) {
             if !self.full {
-                // A read can wake a sleeping card, and a background program must not do that.
-                let status = read_trimmed(&source.device.join("power/runtime_status"));
-                let asleep = status.as_deref() == Some("suspended");
-                let busy = if asleep { None } else { read_u64(&source.device.join("gpu_busy_percent")) };
-                gpu.usage.push(busy.map_or(0.0, |value| value.min(100) as f32));
+                gpu.usage.push(source.light_usage(self.last));
                 continue;
             }
             if source.hwmon_temp.is_none() || source.hwmon_power.is_none() {
@@ -938,6 +970,26 @@ fn hwmon_paths(device: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     (None, None)
 }
 
+/// How long to leave an idle card alone so that it can sleep. `None` if it cannot sleep: runtime power
+/// management is off, or the card drives a display. `device` is `/sys/class/drm/cardN/device`.
+fn gpu_pause(device: &Path) -> Option<Duration> {
+    if read_trimmed(&device.join("power/control")).as_deref() != Some("auto") {
+        return None;
+    }
+    let card = device.parent()?;
+    let prefix = format!("{}-", card.file_name()?.to_string_lossy());
+    let drives_display = fs::read_dir(card.parent()?).into_iter().flatten().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with(&prefix)
+            && read_trimmed(&entry.path().join("enabled")).as_deref() == Some("enabled")
+    });
+    if drives_display {
+        return None;
+    }
+    let delay = read_u64(&device.join("power/autosuspend_delay_ms")).unwrap_or(5000);
+    // The kernel suspends the card some time after the delay, so the next read must come later still.
+    Some(Duration::from_millis(delay.saturating_add(2000)))
+}
+
 /// Finds AMD cards, fills `snap.gpus` ordered by VRAM descending and returns matching sources.
 fn gpu_discover(drm_root: &Path, pci_ids: &str, snap: &mut Snapshot) -> Vec<GpuSource> {
     let Ok(entries) = fs::read_dir(drm_root) else {
@@ -973,6 +1025,7 @@ fn gpu_discover(drm_root: &Path, pci_ids: &str, snap: &mut Snapshot) -> Vec<GpuS
                 device,
                 hwmon_temp,
                 hwmon_power,
+                rest: GpuRest::default(),
             },
             Gpu {
                 name,
@@ -1046,6 +1099,108 @@ mod tests {
         let text = "MemTotal:       100 kB\nCached:        2000 kB\nSwapCached:     999 kB\nSReclaimable:   500 kB\n";
         assert_eq!(parse_meminfo_cached(text), 2500 * 1024);
         assert_eq!(parse_meminfo_cached(""), 0);
+    }
+
+    /// A `/sys/class/drm` with one card. Removed on drop.
+    struct FakeDrm(PathBuf);
+
+    impl FakeDrm {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("otop-drm-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let drm = Self(root);
+            drm.set("card1/device/vendor", "0x1002");
+            drm.set("card1/device/gpu_busy_percent", "0");
+            drm.set("card1/device/power/control", "auto");
+            drm.set("card1/device/power/runtime_status", "active");
+            drm.set("card1/device/power/autosuspend_delay_ms", "3000");
+            drm.set("card1-DP-1/enabled", "disabled");
+            drm
+        }
+
+        fn set(&self, file: &str, text: &str) {
+            let path = self.0.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{text}\n")).unwrap();
+        }
+
+        fn source(&self) -> GpuSource {
+            gpu_discover(&self.0, "", &mut Snapshot::default()).remove(0)
+        }
+
+        fn pause(&self) -> Option<Duration> {
+            gpu_pause(&self.0.join("card1/device"))
+        }
+    }
+
+    impl Drop for FakeDrm {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_idle_card_that_can_sleep_is_left_alone_for_the_pause() {
+        let (start, pause) = (Instant::now(), Some(Duration::from_secs(7)));
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut rest = GpuRest::default();
+        assert!(rest.may_read(false, at(0)));
+        rest.after_read(30, pause, at(0));
+        assert!(rest.may_read(false, at(1)), "a busy card is read each second");
+        rest.after_read(0, pause, at(1));
+        assert!((2..8).all(|secs| !rest.may_read(false, at(secs))));
+        assert!(rest.may_read(false, at(8)));
+        rest.after_read(0, None, at(8));
+        assert!(rest.may_read(false, at(9)), "a card that cannot sleep is read each second");
+    }
+
+    #[test]
+    fn a_sleeping_card_is_not_read_and_one_that_wakes_is_read_at_once() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut rest = GpuRest::default();
+        rest.after_read(0, Some(Duration::from_secs(60)), at(0));
+        assert!(!rest.may_read(true, at(5)));
+        assert!(rest.may_read(false, at(6)));
+        assert!(!rest.may_read(true, at(90)), "asleep wins when the pause is over");
+    }
+
+    #[test]
+    fn only_a_card_with_runtime_pm_and_no_display_can_sleep() {
+        let drm = FakeDrm::new("pause");
+        assert_eq!(drm.pause(), Some(Duration::from_secs(5)));
+        drm.set("card10-DP-1/enabled", "enabled");
+        assert_eq!(drm.pause(), Some(Duration::from_secs(5)), "the display of another card");
+        for bad in ["-1", "junk", ""] {
+            drm.set("card1/device/power/autosuspend_delay_ms", bad);
+            assert_eq!(drm.pause(), Some(Duration::from_secs(7)), "{bad:?}");
+        }
+        drm.set("card1-HDMI-A-1/enabled", "enabled");
+        assert_eq!(drm.pause(), None);
+        drm.set("card1-HDMI-A-1/enabled", "disabled");
+        drm.set("card1/device/power/control", "on");
+        assert_eq!(drm.pause(), None);
+    }
+
+    #[test]
+    fn the_recorder_lets_an_idle_card_sleep() {
+        let drm = FakeDrm::new("light");
+        let mut source = drm.source();
+        let start = Instant::now();
+        let mut usage = |secs| source.light_usage(start + Duration::from_secs(secs));
+        assert_eq!(usage(0), 0.0);
+        // The value shows whether the file was read.
+        drm.set("card1/device/gpu_busy_percent", "40");
+        assert_eq!((usage(1), usage(4)), (0.0, 0.0));
+        assert_eq!((usage(5), usage(6)), (40.0, 40.0));
+        drm.set("card1/device/power/runtime_status", "suspended");
+        assert_eq!(usage(7), 0.0);
+        drm.set("card1/device/power/runtime_status", "active");
+        drm.set("card1/device/gpu_busy_percent", "0");
+        drm.set("card1-DP-1/enabled", "enabled");
+        assert_eq!(usage(8), 0.0);
+        drm.set("card1/device/gpu_busy_percent", "55");
+        assert_eq!(usage(9), 55.0, "a card with a display is read each second");
     }
 
     #[test]

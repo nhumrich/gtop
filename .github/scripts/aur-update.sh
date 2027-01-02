@@ -27,9 +27,22 @@ for line in "pkgver=$version" "pkgrel=1" "sha256sums_x86_64=('$x86_64')" "sha256
   grep -qxF "$line" PKGBUILD || { echo "PKGBUILD has no line: $line" >&2; exit 1; }
 done
 
+if ! grep -q '^[^#]*otop-record\.service' PKGBUILD; then
+  after=$(awk '
+    /^package\(\)/ { inside = 1 }
+    inside && /^}/ { exit }
+    inside && !binary && /^[[:space:]]*install .*\/usr\/bin\/otop"?[[:space:]]*$/ { binary = NR }
+    inside && !folder && /^[[:space:]]*cd / { folder = NR }
+    END { print binary ? binary : folder }
+  ' PKGBUILD)
+  [[ $after ]] || { echo "PKGBUILD has no place in package() for otop-record.service" >&2; exit 1; }
+  sed -i "${after}a\\  install -Dm644 otop-record.service \"\$pkgdir/usr/lib/systemd/user/otop-record.service\"" PKGBUILD
+fi
+
 makepkg --printsrcinfo > .SRCINFO
 makepkg --force --cleanbuild
 test "$(pkg/otop-bin/usr/bin/otop --version)" = "otop $version"
+test -f pkg/otop-bin/usr/lib/systemd/user/otop-record.service || { echo "the package has no otop-record.service" >&2; exit 1; }
 
 git add PKGBUILD .SRCINFO
 if git diff --cached --quiet; then
