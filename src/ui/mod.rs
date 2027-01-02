@@ -159,6 +159,55 @@ mod tests {
         }
     }
 
+    /// The text runs on the foot row of the network card, left to right.
+    fn net_foot(snap: &Snapshot, cols: u16, rows: u16) -> Option<Vec<String>> {
+        let s = render(snap, &State::new(1000), (cols, rows), (10, 20), &Theme::new(None, None));
+        let card = layout::plan(cols, rows, snap).cards.iter().find(|(k, _)| *k == Kind::Net).map(|(_, r)| *r)?;
+        let c = panels::content(card);
+        if c.rows < 4 {
+            return None;
+        }
+        let mut runs: Vec<&Run> = s.text.iter().filter(|r| r.row == c.bottom() - 1 && r.col >= c.col && r.col < c.right()).collect();
+        runs.sort_by_key(|r| r.col);
+        Some(runs.iter().map(|r| r.text.clone()).collect())
+    }
+
+    #[test]
+    fn network_foot_shows_the_peak_rates_after_the_totals() {
+        let snap = demo::snapshot();
+        let foot = net_foot(&snap, 200, 45).expect("foot row").join("");
+        let want = format!(
+            "Peak \u{25bc} {}  \u{25b2} {}",
+            format::rate(f64::from(snap.network.peak_down)),
+            format::rate(f64::from(snap.network.peak_up))
+        );
+        assert!(snap.network.peak_down > 0.0);
+        assert!(foot.contains(&want), "{foot}");
+        assert!(foot.find("Total").expect("total") < foot.find("Peak").expect("peak"));
+    }
+
+    #[test]
+    fn network_peak_drops_whole_and_the_scale_label_keeps_priority() {
+        let snap = demo::snapshot();
+        let (mut seen_peak, mut seen_cut) = (false, false);
+        for cols in 20..=200u16 {
+            let Some(foot) = net_foot(&snap, cols, 45) else { continue };
+            let text = foot.join("");
+            let label = text.contains('\u{b1}');
+            let peak = text.contains("Peak");
+            if peak {
+                assert!(label, "{cols}: the peak must not push out the scale label: {text}");
+                assert_eq!(text.matches('\u{25bc}').count(), 2, "{cols}: {text}");
+                assert_eq!(text.matches('\u{25b2}').count(), 2, "{cols}: {text}");
+                seen_peak = true;
+            } else {
+                assert!(!text.contains("Pea"), "{cols}: cut peak: {text}");
+                seen_cut |= label;
+            }
+        }
+        assert!(seen_peak && seen_cut, "some width shows the peak and some shows only the label");
+    }
+
     fn boxes_scene(cols: u16, rows: u16) -> (Scene, State) {
         let snap = demo::snapshot();
         let mut state = State::new(1000);

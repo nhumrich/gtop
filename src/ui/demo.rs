@@ -115,8 +115,7 @@ impl Demo {
 
         let down = 2.4e6 * wave(t, 31.0, 0.0).powi(3) + 1.5e5 * (self.rng.next()) + if t as u32 % 70 < 6 { 9.0e6 } else { 0.0 };
         let up = 3.0e5 * wave(t, 17.0, 2.0).powi(2) + 4.0e4 * self.rng.next();
-        s.network.down.push(down);
-        s.network.up.push(up);
+        s.network.push_rates(down, up);
         s.network.total_down += down as u64;
         s.network.total_up += up as u64;
 

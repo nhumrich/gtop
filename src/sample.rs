@@ -104,6 +104,19 @@ pub struct Network {
     pub up: Series,
     pub total_down: u64,
     pub total_up: u64,
+    /// Highest rate seen since the program started.
+    pub peak_down: f32,
+    pub peak_up: f32,
+}
+
+impl Network {
+    /// Adds one sample to both series and raises the peaks.
+    pub fn push_rates(&mut self, down: f32, up: f32) {
+        self.down.push(down);
+        self.up.push(up);
+        self.peak_down = self.peak_down.max(down);
+        self.peak_up = self.peak_up.max(up);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -173,5 +186,19 @@ mod tests {
         cpu.push_cores(vec![2.0, 3.0]);
         assert_eq!(cpu.core_history[0].values().collect::<Vec<_>>(), [10.0, 11.0, 1.0, 2.0]);
         assert_eq!(cpu.core_history[1].values().collect::<Vec<_>>(), [3.0]);
+    }
+
+    #[test]
+    fn network_peaks_keep_the_highest_rate_even_after_it_leaves_the_history() {
+        let mut n = Network::default();
+        n.push_rates(5.0, 1.0);
+        n.push_rates(9.0, 0.5);
+        n.push_rates(2.0, 0.0);
+        assert_eq!((n.peak_down, n.peak_up), (9.0, 1.0));
+        for _ in 0..HISTORY + 1 {
+            n.push_rates(0.0, 0.0);
+        }
+        assert_eq!((n.peak_down, n.peak_up), (9.0, 1.0));
+        assert_eq!(n.down.last(), 0.0);
     }
 }

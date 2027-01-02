@@ -481,9 +481,23 @@ pub fn network(cv: &mut Canvas, card: Rect, snap: &Snapshot) {
             ("\u{25b2} ", cv.style(t.up)),
             (&*u, val),
         ];
-        let used = cv.segs(c.col, row, &left);
+        let mut used = cv.segs(c.col, row, &left);
         let label = format!("\u{b1}{}", format::rate_label(f64::from(scale)));
-        if c.cols > used + tgk::TextLayer::width_of(&label) + 2 {
+        let label_w = tgk::TextLayer::width_of(&label);
+        let (pd, pu) = (format::rate(f64::from(n.peak_down)), format::rate(f64::from(n.peak_up)));
+        let peak = [
+            ("Peak ", dim),
+            ("\u{25bc} ", cv.style(t.down)),
+            (&*pd, val),
+            ("  ", dim),
+            ("\u{25b2} ", cv.style(t.up)),
+            (&*pu, val),
+        ];
+        // The scale label has priority, and the peak is drawn whole or not at all.
+        if c.cols > used + 2 + Canvas::segs_width(&peak) + label_w + 2 {
+            used += 2 + cv.segs(c.col + used + 2, row, &peak);
+        }
+        if c.cols > used + label_w + 2 {
             cv.put_right(c.right(), row, c.cols, &label, dim);
         }
     }

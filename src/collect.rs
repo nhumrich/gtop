@@ -256,8 +256,7 @@ impl Collector {
 
         let network = &mut self.snap.network;
         network.interface = busiest.map(|(name, _)| name.to_owned()).unwrap_or_default();
-        network.down.push(down as f32);
-        network.up.push(up as f32);
+        network.push_rates(down as f32, up as f32);
         network.total_down = total_down;
         network.total_up = total_up;
         self.net_prev = totals;
