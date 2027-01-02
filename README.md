@@ -13,7 +13,7 @@ The list shows a small CPU graph on each row. Press `Enter` for details, `t` for
 | ![otop with the detail pane open](assets/details.png)<br>The detail pane shows more about one process. | ![otop with the process tree](assets/tree.png)<br>The tree shows which process started which. Fold a branch with `[`. |
 | ![otop with boxes sized by CPU](assets/boxes-cpu.png)<br>Boxes by CPU: one box for each program. | ![otop with boxes sized by memory](assets/boxes-memory.png)<br>Boxes by memory. |
 | ![otop with the CPU card as a heatmap](assets/heatmap.png)<br>The heatmap shows every core over time. | ![otop with the mouse over a disk](assets/hover.png)<br>Move the mouse over a disk to see its size and speed. |
-| ![otop on a light background](assets/light.png)<br>otop takes its colours from the terminal, light or dark. | |
+| ![otop on a light background](assets/light.png)<br>otop takes its colours from the terminal, light or dark. | ![otop with the CPU card as a stacked graph](assets/stacked.png)<br>The stacked graph shows which program used the CPU, also after the program has ended. |
 
 ## Requirements
 
@@ -59,6 +59,7 @@ Or build it from source:
 | [ ] | In the tree: fold or unfold the selected branch. `[` on a process with no children folds its parent. |
 | b | Switch between the list and the boxes: one box per program. The size is the CPU of all its processes when the sort is CPU, and the memory for every other sort. |
 | h | Switch the CPU card between the graph and a heatmap: one row per core, newest at the right |
+| s | Switch the CPU card between the graph and a stacked graph of CPU by program. The five programs with the most CPU in the shown time get a band each; the rest are "other". The top of the stack is the total CPU. A legend with the current percent of each band replaces the core bars. A grey band "not recorded" shows time from before otop started. Only one CPU view is active at a time |
 | i | Show process CPU as a share of the whole machine or of one core (can pass 100) |
 | / | Filter. Enter keeps the filter. Esc clears it. |
 | x | Send TERM to the selected process (asks first) |
@@ -90,6 +91,7 @@ The default sort is memory, largest first. The detail pane shows the name, PID, 
 | `--boxes` | Start in the boxes. |
 | `--per-core` | Start with CPU as a share of one core. |
 | `--heatmap` | Start with the CPU card as a heatmap. |
+| `--stacked` | Start with the CPU card as a stacked graph by program. If you also set `--heatmap`, the stacked graph wins. |
 | `--record` | Record system load in the background. See [History](#history). Takes no other flag. |
 | `--snapshot <file.svg>` | Write one frame as an SVG file and exit. |
 | `--size <COLSxROWS>` | Frame size for `--snapshot`. Default 160x45. |
@@ -107,6 +109,7 @@ otop reads `$XDG_CONFIG_HOME/otop/config.toml`. If `XDG_CONFIG_HOME` is not set,
     boxes = false      # start in the boxes
     per_core = false   # show process CPU as a share of one core
     heatmap = false    # show the CPU card as a heatmap
+    stacked = false    # show the CPU card as a stacked graph by program (wins over heatmap)
 
 Flags override the file. An unknown key or a bad value prints the file, the key and the reason, and otop exits with a non-zero code before it draws anything.
 

@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ui::state::{SortKey, State};
+use crate::ui::state::{CpuView, SortKey, State};
 
 const SORT_NAMES: &str = "cpu, cpu-direct, mem, pid, name, user, threads or command";
 
-pub const KEYS: [&str; 7] = ["sort", "reverse", "interval", "tree", "boxes", "per_core", "heatmap"];
+pub const KEYS: [&str; 8] = ["sort", "reverse", "interval", "tree", "boxes", "per_core", "heatmap", "stacked"];
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
@@ -19,6 +19,7 @@ pub struct Config {
     pub boxes: bool,
     pub per_core: bool,
     pub heatmap: bool,
+    pub stacked: bool,
 }
 
 /// `$XDG_CONFIG_HOME/otop/config.toml`, else `~/.config/otop/config.toml`.
@@ -60,6 +61,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, String> {
             "boxes" => out.boxes = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "per_core" => out.per_core = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "heatmap" => out.heatmap = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
+            "stacked" => out.stacked = value.as_bool().ok_or_else(|| bad("expected true or false"))?,
             "interval" => {
                 let ms = value.as_integer().ok_or_else(|| bad("expected a whole number of milliseconds"))?;
                 let ms = u32::try_from(ms).ok().filter(|ms| (250..=5000).contains(ms));
@@ -99,7 +101,13 @@ pub fn apply(config: &Config, state: &mut State) {
     state.tree = config.tree;
     state.boxes = config.boxes;
     state.per_core = config.per_core;
-    state.heatmap = config.heatmap;
+    state.cpu_view = if config.stacked {
+        CpuView::Stacked
+    } else if config.heatmap {
+        CpuView::Heatmap
+    } else {
+        CpuView::Graph
+    };
 }
 
 #[cfg(test)]
@@ -117,10 +125,10 @@ mod tests {
 
     #[test]
     fn reads_every_key() {
-        let c = p("sort = \"cpu\"\nreverse = true\ninterval = 500\ntree = true\nboxes = true\nper_core = true\nheatmap = true\n").unwrap();
+        let c = p("sort = \"cpu\"\nreverse = true\ninterval = 500\ntree = true\nboxes = true\nper_core = true\nheatmap = true\nstacked = true\n").unwrap();
         assert_eq!(
             c,
-            Config { sort: Some(SortKey::Cpu), cpu_direct: false, reverse: true, interval: Some(500), tree: true, boxes: true, per_core: true, heatmap: true }
+            Config { sort: Some(SortKey::Cpu), cpu_direct: false, reverse: true, interval: Some(500), tree: true, boxes: true, per_core: true, heatmap: true, stacked: true }
         );
     }
 
@@ -155,6 +163,17 @@ mod tests {
     }
 
     #[test]
+    fn stacked_beats_heatmap_when_both_are_set() {
+        let mut st = State::new(1000);
+        apply(&p("heatmap = true\nstacked = true\n").unwrap(), &mut st);
+        assert_eq!(st.cpu_view, CpuView::Stacked);
+        apply(&p("heatmap = true\n").unwrap(), &mut st);
+        assert_eq!(st.cpu_view, CpuView::Heatmap);
+        apply(&p("").unwrap(), &mut st);
+        assert_eq!(st.cpu_view, CpuView::Graph);
+    }
+
+    #[test]
     fn bad_values_name_file_and_key() {
         for (text, key) in [
             ("sort = \"size\"", "sort"),
@@ -163,6 +182,7 @@ mod tests {
             ("tree = 1", "tree"),
             ("per_core = \"x\"", "per_core"),
             ("heatmap = 1", "heatmap"),
+            ("stacked = 1", "stacked"),
             ("interval = 10", "interval"),
             ("interval = 99999", "interval"),
             ("interval = -5", "interval"),

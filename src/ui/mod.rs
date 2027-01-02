@@ -7,6 +7,7 @@ pub mod draw;
 pub mod format;
 pub mod layout;
 pub mod panels;
+pub mod programs;
 pub mod state;
 pub mod tree;
 pub mod svg;
@@ -67,7 +68,7 @@ pub fn render(snap: &Snapshot, state: &State, size: (u16, u16), cell: (u32, u32)
     let mut table_rows = 0;
     for (kind, r) in &plan.cards {
         match kind {
-            Kind::Cpu => panels::cpu(&mut cv, *r, snap, state.heatmap),
+            Kind::Cpu => panels::cpu(&mut cv, *r, snap, state),
             Kind::Mem => panels::memory(&mut cv, *r, snap),
             Kind::Gpu => panels::gpu(&mut cv, *r, snap),
             Kind::Net => panels::network(&mut cv, *r, snap),
@@ -212,7 +213,11 @@ mod tests {
         hist_core.update(state::Input::Char('c'), &hsnap);
         let mut few = snap.clone();
         few.cpu.push_cores(vec![1.0; 200]);
+        let (stacked_snap, stacked) = demo::stacked_state();
+        let mut unrecorded = State::new(1000);
+        unrecorded.update(state::Input::Char('s'), &snap);
         let theme = Theme::new(None, None);
+        let light = Theme::new(Some(theme::Rgb(255, 255, 255)), Some(theme::Rgb(0x1f, 0x23, 0x28)));
         for cols in 0..=200u16 {
             for rows in [0u16, 1, 2, 3, 5, 7, 8, 9, 12, 16, 24, 35, 45, 60] {
                 if cols % 7 != 0 && cols > 40 && cols != 80 && cols != 120 && cols != 160 && cols != 200 {
@@ -230,6 +235,10 @@ mod tests {
                 check_text(&render(&snap, &heat, (cols, rows), (10, 20), &theme));
                 check_text(&render(&few, &heat, (cols, rows), (10, 20), &theme));
                 check_text(&render(&Snapshot::default(), &heat, (cols, rows), (10, 20), &theme));
+                check_text(&render(&stacked_snap, &stacked, (cols, rows), (10, 20), &theme));
+                check_text(&render(&stacked_snap, &stacked, (cols, rows), (10, 20), &light));
+                check_text(&render(&snap, &unrecorded, (cols, rows), (10, 20), &theme));
+                check_text(&render(&Snapshot::default(), &stacked, (cols, rows), (10, 20), &theme));
             }
         }
     }
@@ -461,7 +470,7 @@ mod tests {
 
     fn cpu_card(snap: &Snapshot, heat: bool, size: (u16, u16), cell: (u32, u32), theme: &Theme) -> (Scene, Rect) {
         let mut state = State::new(1000);
-        state.heatmap = heat;
+        state.cpu_view = if heat { state::CpuView::Heatmap } else { state::CpuView::Graph };
         let s = render(snap, &state, size, cell, theme);
         let card = layout::plan(size.0, size.1, snap).cards.iter().find(|(k, _)| *k == layout::Kind::Cpu).map(|(_, r)| *r).expect("cpu card");
         (s, card)
@@ -524,6 +533,111 @@ mod tests {
             }
         }
         assert!(small > 0, "a size with a tiny CPU card exists");
+    }
+
+    fn cpu_runs(s: &Scene, card: Rect) -> Vec<&Run> {
+        let c = panels::content(card);
+        s.text.iter().filter(|r| r.row > c.row && r.row < c.bottom() && r.col >= c.col && r.col < c.right()).collect()
+    }
+
+    #[test]
+    fn stacked_view_has_a_legend_with_a_percent_for_each_program_and_keeps_the_title() {
+        let (snap, state) = demo::stacked_state();
+        let theme = Theme::new(None, None);
+        let s = render(&snap, &state, (160, 45), (10, 20), &theme);
+        let card = layout::plan(160, 45, &snap).cards.iter().find(|(k, _)| *k == Kind::Cpu).map(|(_, r)| *r).expect("cpu card");
+        let c = panels::content(card);
+        assert!(s.text.iter().any(|r| r.row == c.row && r.text.starts_with("CPU")));
+        let runs = cpu_runs(&s, card);
+        let names: Vec<&str> = runs.iter().filter(|r| !r.text.ends_with('%')).map(|r| r.text.as_str()).collect();
+        for want in ["ffmpeg", "other"] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+        let pcts = runs.iter().filter(|r| r.text.ends_with('%')).count();
+        assert!(pcts >= 6, "a percent for each of 5 programs and other: {pcts}");
+        assert!(runs.iter().all(|r| !r.text.contains("not recorded")), "every sample has programs");
+    }
+
+    #[test]
+    fn stacked_view_replaces_the_core_bars_and_the_default_view_is_unchanged() {
+        let (snap, state) = demo::stacked_state();
+        let theme = Theme::new(None, None);
+        let stacked = render(&snap, &state, (160, 45), (10, 20), &theme);
+        let normal = render(&snap, &State::new(1000), (160, 45), (10, 20), &theme);
+        assert!(stacked.pixmap.data() != normal.pixmap.data());
+        let card = layout::plan(160, 45, &snap).cards.iter().find(|(k, _)| *k == Kind::Cpu).map(|(_, r)| *r).expect("cpu card");
+        let core_runs = |s: &Scene| cpu_runs(s, card).iter().filter(|r| r.text.trim().len() == 2 && r.text.trim().chars().all(|c| c.is_ascii_digit())).count();
+        assert!(core_runs(&normal) > 3, "the normal view prints core numbers");
+        assert_eq!(core_runs(&stacked), 0);
+        let mut back = state.clone();
+        back.update(state::Input::Char('s'), &snap);
+        let mut plain = State::new(1000);
+        plain.update(state::Input::Char('s'), &snap);
+        plain.update(state::Input::Char('s'), &snap);
+        assert_eq!(render(&snap, &back, (160, 45), (10, 20), &theme).pixmap.data(), render(&snap, &plain, (160, 45), (10, 20), &theme).pixmap.data());
+    }
+
+    #[test]
+    fn stacked_view_without_history_shows_the_total_as_not_recorded() {
+        let snap = demo::snapshot();
+        let mut state = State::new(1000);
+        state.update(state::Input::Char('s'), &snap);
+        let theme = Theme::new(None, None);
+        let s = render(&snap, &state, (160, 45), (10, 20), &theme);
+        let card = layout::plan(160, 45, &snap).cards.iter().find(|(k, _)| *k == Kind::Cpu).map(|(_, r)| *r).expect("cpu card");
+        let runs = cpu_runs(&s, card);
+        assert!(runs.iter().any(|r| r.text == "not recorded"));
+        assert!(runs.iter().all(|r| r.text != "ffmpeg"), "no program is named for samples without programs");
+    }
+
+    #[test]
+    fn stacked_view_falls_back_to_the_normal_view_when_too_small_and_drops_whole_legend_entries() {
+        let theme = Theme::new(None, None);
+        let (snap, state) = demo::stacked_state();
+        let normal = State::new(1000);
+        let mut small = 0;
+        let mut counts = Vec::new();
+        for rows in 6..40u16 {
+            let plan = layout::plan(80, rows, &snap);
+            let Some((_, card)) = plan.cards.iter().find(|(k, _)| *k == Kind::Cpu) else { continue };
+            let s = render(&snap, &state, (80, rows), (10, 20), &theme);
+            if panels::content(*card).rows < 5 {
+                small += 1;
+                assert_eq!(s.pixmap.data(), render(&snap, &normal, (80, rows), (10, 20), &theme).pixmap.data(), "80x{rows}");
+            } else {
+                let entries = cpu_runs(&s, *card).iter().filter(|r| r.text.ends_with('%')).count();
+                counts.push((panels::content(*card).rows, entries));
+            }
+        }
+        assert!(small > 0);
+        assert!(counts.windows(2).all(|w| w[0].0 > w[1].0 || w[0].1 <= w[1].1), "a taller card never shows fewer entries: {counts:?}");
+        assert!(counts.iter().any(|(_, n)| *n > 0 && *n < 6), "a short card drops entries from the end: {counts:?}");
+    }
+
+    #[test]
+    fn stacked_bands_keep_their_colours_from_one_frame_to_the_next() {
+        let (snap, mut state) = demo::stacked_state();
+        let theme = Theme::new(None, None);
+        let card = layout::plan(160, 45, &snap).cards.iter().find(|(k, _)| *k == Kind::Cpu).map(|(_, r)| *r).expect("cpu card");
+        let marks = |st: &State| -> Vec<(String, Vec<u8>)> {
+            let s = render(&snap, st, (160, 45), (10, 20), &theme);
+            cpu_runs(&s, card).iter().filter(|r| !r.text.ends_with('%')).map(|r| {
+                let x = u32::from(r.col) * 10 - 6;
+                let y = u32::from(r.row) * 20 + 10;
+                let p = s.pixmap.pixel(x, y).expect("pixel");
+                (r.text.clone(), vec![p.red(), p.green(), p.blue()])
+            }).collect()
+        };
+        let before = marks(&state);
+        let mut more = snap.clone();
+        more.processes.iter_mut().for_each(|p| p.cpu = if p.name == "slack" { 30.0 } else { p.cpu });
+        state.record_programs(&more);
+        let after = marks(&state);
+        for (name, colour) in &before {
+            if let Some((_, c2)) = after.iter().find(|(n, _)| n == name) {
+                assert_eq!(colour, c2, "{name} keeps its colour");
+            }
+        }
     }
 
     #[test]
@@ -832,9 +946,9 @@ mod tests {
         let dir = std::env::var("OTOP_SHOTS").expect("set OTOP_SHOTS to the folder for the SVG files");
         let dark = Theme::new(None, None);
         let light = Theme::new(Some(theme::Rgb(250, 250, 247)), Some(theme::Rgb(36, 40, 46)));
-        let mut demo = demo::Demo::new();
-        let mut snap = demo.snap.clone();
         let mut hist = State::new(1000);
+        let mut demo = demo::Demo::observed(false, &mut |s| hist.record_programs(s));
+        let mut snap = demo.snap.clone();
         // The pane starts its CPU graph when it opens, so it opens before the samples.
         let mut details = State::new(1000);
         details.selected = Some(2155);
@@ -842,6 +956,7 @@ mod tests {
         for _ in 0..120 {
             snap = demo.sample().clone();
             hist.smooth_cpu(&snap, 1.0);
+            hist.record_programs(&snap);
             details.smooth_cpu(&snap, 1.0);
             details.update(state::Input::Tick, &snap);
         }
@@ -878,6 +993,7 @@ mod tests {
             ("boxes-cpu", &dark, keys("bc")),
             ("boxes-memory", &dark, keys("b")),
             ("heatmap", &dark, keys("h")),
+            ("stacked", &dark, keys("s")),
             ("hover", &dark, hover),
             ("light", &light, hist.clone()),
         ];

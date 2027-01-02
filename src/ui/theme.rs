@@ -40,6 +40,12 @@ pub struct Theme {
     pub disk: Rgb,
     pub warn: Rgb,
     pub crit: Rgb,
+    /// One colour for each program band of the stacked CPU view. Not the warn or crit hues, which mean load.
+    pub bands: [Rgb; 5],
+    /// Every program below the shown ones.
+    pub other: Rgb,
+    /// Time before otop started, which has a total but no programs.
+    pub unknown: Rgb,
     pub dark: bool,
 }
 
@@ -72,6 +78,15 @@ impl Theme {
             disk: tone(Rgb(0x6f, 0xd3, 0xb8)),
             warn: tone(Rgb(0xea, 0xa8, 0x3c)),
             crit: tone(Rgb(0xf0, 0x5f, 0x5f)),
+            bands: [
+                tone(Rgb(0x6e, 0xa8, 0xfe)),
+                tone(Rgb(0xee, 0x9f, 0x5a)),
+                tone(Rgb(0x5f, 0xcf, 0x8a)),
+                tone(Rgb(0xe0, 0x70, 0xb8)),
+                tone(Rgb(0xd8, 0xd0, 0x50)),
+            ],
+            other: fg.mix(card, 0.5),
+            unknown: card.mix(fg, 0.16),
             dark,
         }
     }
@@ -123,6 +138,43 @@ mod tests {
             let normal = contrast(t.track, t.card);
             let hi = contrast(t.track_hi, t.card_hi);
             assert!(hi >= normal && hi >= 1.25, "dark={}: {hi} vs {normal}", t.dark);
+        }
+    }
+
+    /// CIE76 colour difference.
+    fn delta_e(a: Rgb, b: Rgb) -> f32 {
+        let lab = |c: Rgb| {
+            let (r, g, bl) = (linear(c.0), linear(c.1), linear(c.2));
+            let x = (0.4124 * r + 0.3576 * g + 0.1805 * bl) / 0.95047;
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+            let z = (0.0193 * r + 0.1192 * g + 0.9505 * bl) / 1.08883;
+            let f = |t: f32| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
+            let (fx, fy, fz) = (f(x), f(y), f(z));
+            (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+        };
+        let (a, b) = (lab(a), lab(b));
+        ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn band_colours_stand_out_from_the_card_and_from_each_other() {
+        for t in themes() {
+            let all: Vec<Rgb> = t.bands.iter().copied().chain([t.other]).collect();
+            for (i, c) in all.iter().enumerate() {
+                assert!(contrast(*c, t.card) >= 3.0, "dark={}: colour {i} on the card: {}", t.dark, contrast(*c, t.card));
+                for (j, d) in all.iter().enumerate().skip(i + 1) {
+                    assert!(delta_e(*c, *d) >= 25.0, "dark={}: colours {i} and {j} differ by {}", t.dark, delta_e(*c, *d));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_unrecorded_band_differs_from_other_and_from_the_card() {
+        for t in themes() {
+            assert!(delta_e(t.unknown, t.other) >= 20.0, "dark={}", t.dark);
+            assert!(contrast(t.unknown, t.card) >= 1.2, "dark={}", t.dark);
+            assert!(contrast(t.other, t.unknown) >= 1.5, "dark={}", t.dark);
         }
     }
 

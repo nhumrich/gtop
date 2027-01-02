@@ -297,6 +297,82 @@ impl Canvas {
         }
     }
 
+    /// Samples a `graph` of width `w` pixels shows, so other views can cover the same time span.
+    pub fn graph_cells(&self, w: f32) -> usize {
+        (w.max(0.0) / (self.cw / 2.0).max(2.0)) as usize + 1
+    }
+
+    /// Stacked areas with the geometry of `graph`. `layers` go bottom first; each holds one 0..=1 share of the
+    /// full height per sample, oldest first, newest at the right edge. A sample where any layer is not finite is
+    /// missing and leaves a gap. The stack stops at the top of the plot.
+    /// Paints from the top layer down, each over the area below it, so edges never leave a seam.
+    pub fn stacked(&mut self, x: f32, y: f32, w: f32, h: f32, layers: &[(Rgb, &[f32])]) {
+        if !(w >= 4.0 && h >= 4.0 && x.is_finite() && y.is_finite()) || layers.is_empty() {
+            return;
+        }
+        let step = (self.cw / 2.0).max(2.0);
+        let n = layers.iter().map(|(_, v)| v.len()).min().unwrap_or(0).min((w / step) as usize + 1);
+        if n == 0 {
+            return;
+        }
+        let pad = 2.0 * self.s;
+        let (base, span) = (y + h - pad, h - pad * 2.0);
+        let right = x + w;
+        let px_at = |i: usize| right - (n - 1 - i) as f32 * step;
+        let mut tops: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut acc = 0.0f32;
+            let mut col = Vec::with_capacity(layers.len());
+            let mut ok = true;
+            for (_, v) in layers {
+                let v = v[v.len() - n + i];
+                ok &= v.is_finite();
+                acc = (acc + v.max(0.0)).min(1.0);
+                col.push(base - acc * span);
+            }
+            tops.push(ok.then_some(col));
+        }
+        let mut i = 0;
+        while i < n {
+            if tops[i].is_none() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n && tops[i].is_some() {
+                i += 1;
+            }
+            for k in (0..layers.len()).rev() {
+                let empty = (start..i).all(|j| tops[j].as_ref().is_some_and(|t| t[k] >= if k == 0 { base } else { t[k - 1] }));
+                if empty {
+                    continue;
+                }
+                let c = layers[k].0;
+                let pts: Vec<(f32, f32)> = (start..i).filter_map(|j| tops[j].as_ref().map(|t| (px_at(j), t[k]))).collect();
+                self.stacked_area(&pts, base, c);
+            }
+        }
+    }
+
+    fn stacked_area(&mut self, pts: &[(f32, f32)], base: f32, c: Rgb) {
+        let Some(&(x0, y0)) = pts.first() else { return };
+        let mut pb = PathBuilder::new();
+        if pts.len() == 1 {
+            let half = self.cw / 4.0;
+            pb.push_rect(SkRect::from_ltrb(x0 - half, y0, x0, base).unwrap_or_else(|| SkRect::from_xywh(x0, y0, 0.01, 0.01).expect("rect")));
+        } else {
+            pb.move_to(x0, base);
+            for (px, py) in pts {
+                pb.line_to(*px, *py);
+            }
+            pb.line_to(pts[pts.len() - 1].0, base);
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            self.pm.fill_path(&path, &paint(c, 1.0), FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
     /// One unbroken part of a graph. `pts` are pixels, left to right.
     #[allow(clippy::too_many_arguments)]
     fn graph_run(&mut self, pts: &[(f32, f32)], y: f32, h: f32, base: f32, c: Rgb, grow: Grow) {
@@ -804,6 +880,71 @@ mod tests {
         cv.heatmap(-50.0, -50.0, 500.0, 500.0, &[series(&[f32::NAN, 1e9])]);
         cv.heatmap(0.0, 0.0, 10.0, 10.0, &[]);
         cv.heatmap(0.0, 0.0, 10.0, 10.0, &[Series::default()]);
+    }
+
+    #[test]
+    fn stacked_layers_sit_on_each_other_with_the_newest_at_the_right() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(12, 6, (10, 20), &t);
+        let (a, b) = (Rgb(200, 30, 30), Rgb(30, 30, 200));
+        // Three samples, 10px apart at the right edge of a 100x100 plot: the top of each layer is flat.
+        cv.stacked(0.0, 0.0, 100.0, 100.0, &[(a, &[0.4, 0.4, 0.4]), (b, &[0.3, 0.3, 0.3])]);
+        assert_eq!(px(&cv, 95, 95), a, "layer one at the bottom");
+        assert_eq!(px(&cv, 95, 100 - 2 - (0.55 * 96.0) as u32), b, "layer two above it");
+        assert_eq!(px(&cv, 95, 100 - 2 - (0.85 * 96.0) as u32), t.bg, "nothing above the total");
+        assert_eq!(px(&cv, 50, 95), t.bg, "no samples at the far left");
+    }
+
+    #[test]
+    fn a_missing_sample_leaves_a_gap_in_every_layer() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(20, 6, (10, 20), &t);
+        let a = Rgb(200, 30, 30);
+        cv.stacked(0.0, 0.0, 200.0, 100.0, &[(a, &[0.5, 0.5, f32::NAN, 0.5, 0.5, 0.5, 0.5])]);
+        let xs: Vec<u32> = (0..200).filter(|x| px(&cv, *x, 97) == a).collect();
+        assert!(!xs.is_empty());
+        let gap = xs.windows(2).any(|w| w[1] - w[0] > 4);
+        assert!(gap, "the NaN splits the area: {xs:?}");
+    }
+
+    #[test]
+    fn a_layer_of_zeros_draws_nothing_and_sums_above_one_stop_at_the_top() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(12, 6, (10, 20), &t);
+        let (a, b) = (Rgb(200, 30, 30), Rgb(30, 30, 200));
+        cv.stacked(0.0, 0.0, 100.0, 100.0, &[(a, &[0.0, 0.0]), (b, &[5.0, 5.0])]);
+        assert_eq!(px(&cv, 95, 60), b);
+        assert!(!(0..100).any(|y| px(&cv, 95, y) == a), "the empty layer leaves no pixel");
+        assert_eq!(painted(&cv, t.bg, 0, 0, 100, 100).1, 0, "everything stays inside the plot");
+    }
+
+    #[test]
+    fn a_single_sample_still_shows() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(12, 6, (10, 20), &t);
+        cv.stacked(0.0, 0.0, 100.0, 100.0, &[(Rgb(200, 30, 30), &[0.8])]);
+        assert!(painted(&cv, t.bg, 0, 0, 100, 100).0 > 0);
+    }
+
+    #[test]
+    fn stacked_ignores_degenerate_input() {
+        let t = Theme::new(None, None);
+        let mut cv = Canvas::new(4, 2, (10, 20), &t);
+        let a = Rgb(1, 2, 3);
+        cv.stacked(0.0, 0.0, 0.0, 10.0, &[(a, &[1.0])]);
+        cv.stacked(-50.0, -50.0, 500.0, 500.0, &[(a, &[f32::NAN, 1e9, f32::INFINITY, -4.0])]);
+        cv.stacked(0.0, 0.0, 10.0, 10.0, &[]);
+        cv.stacked(0.0, 0.0, 10.0, 10.0, &[(a, &[])]);
+        cv.stacked(0.0, 0.0, 10.0, 10.0, &[(a, &[0.5, 0.5]), (a, &[0.5])]);
+        cv.stacked(f32::NAN, 0.0, 10.0, 10.0, &[(a, &[0.5])]);
+    }
+
+    #[test]
+    fn graph_cells_matches_the_samples_the_graph_draws() {
+        let t = Theme::new(None, None);
+        let cv = Canvas::new(10, 3, (10, 20), &t);
+        assert_eq!(cv.graph_cells(100.0), 21);
+        assert_eq!(cv.graph_cells(0.0), 1);
     }
 
     /// Counts the pixels that differ from the background inside and outside a pixel box.

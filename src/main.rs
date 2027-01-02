@@ -7,7 +7,7 @@ mod ui;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use ui::state::{Action, Hit, Input, State};
+use ui::state::{Action, CpuView, Hit, Input, State};
 use ui::theme::{Rgb, Theme};
 
 /// Rates and per-core load need two samples, so the second one comes early.
@@ -29,13 +29,14 @@ Options:
   --boxes                start in the treemap (by CPU or memory, as the sort)
   --per-core             show process CPU as a share of one core
   --heatmap              show the CPU card as a per-core heatmap
+  --stacked              show the CPU card as stacked CPU by program (wins over --heatmap)
   --record               record the last 10 minutes of CPU, memory, GPU and
                          network in the background, for the graphs to start with
   --details              open the detail pane of the first row in --snapshot
   --help                 show this help
   --version              show the version
 
-Settings file keys: sort, reverse, interval, tree, boxes, per_core, heatmap.
+Settings file keys: sort, reverse, interval, tree, boxes, per_core, heatmap, stacked.
 Flags override the file.
 
 Press ? in the app for the keys.";
@@ -51,6 +52,7 @@ struct Args {
     boxes: bool,
     per_core: bool,
     heatmap: bool,
+    stacked: bool,
 }
 
 enum Parsed {
@@ -60,7 +62,7 @@ enum Parsed {
 }
 
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, boxes: false, per_core: false, heatmap: false };
+    let mut out = Args { interval: None, config: None, demo: false, snapshot: None, size: (160, 45), details: false, tree: false, boxes: false, per_core: false, heatmap: false, stacked: false };
     if args.iter().any(|a| a == "--record") {
         return if args.len() == 1 { Ok(Parsed::Record) } else { Err("--record takes no other option".to_owned()) };
     }
@@ -76,6 +78,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--boxes" => out.boxes = true,
             "--per-core" => out.per_core = true,
             "--heatmap" => out.heatmap = true,
+            "--stacked" => out.stacked = true,
             "--interval" => {
                 let v = value("--interval")?;
                 let ms: u32 = v.parse().map_err(|_| format!("bad interval: {v}"))?;
@@ -194,33 +197,42 @@ fn initial_state(args: &Args, config: &config::Config) -> State {
     state.tree |= args.tree;
     state.boxes |= args.boxes;
     state.per_core |= args.per_core;
-    state.heatmap |= args.heatmap;
+    if args.stacked {
+        state.cpu_view = CpuView::Stacked;
+    } else if args.heatmap && state.cpu_view != CpuView::Stacked {
+        state.cpu_view = CpuView::Heatmap;
+    }
     state
 }
 
-fn source(args: &Args) -> Source {
+/// The demo has 360 samples before the first one. They go to the program history too, so the stacked view
+/// is full at once.
+fn source(args: &Args, state: &mut State) -> Source {
     if args.demo {
-        Source::Demo(ui::demo::Demo::new())
+        Source::Demo(ui::demo::Demo::observed(false, &mut |snap| state.record_programs(snap)))
     } else {
         Source::Live(Box::default())
     }
 }
 
 fn write_snapshot(args: &Args, config: &config::Config, path: &str) -> Result<(), String> {
-    let mut src = source(args);
     let mut state = initial_state(args, config);
+    let mut src = source(args, &mut state);
     let mut snap = src.first_sample(state.interval_ms).clone();
     state.smooth_cpu(&snap, 0.0);
+    state.record_programs(&snap);
     // Live CPU needs a real interval. The demo has none, so it takes enough samples to fill the row graphs.
     if args.demo {
         for _ in 0..ui::state::CPU_TRAIL {
             snap = src.sample().clone();
             state.smooth_cpu(&snap, 1.0);
+            state.record_programs(&snap);
         }
     } else {
         std::thread::sleep(WARM_UP);
         snap = src.sample().clone();
         state.smooth_cpu(&snap, WARM_UP.as_secs_f32());
+        state.record_programs(&snap);
     }
     if args.details {
         state.update(Input::Enter, &snap);
@@ -308,10 +320,11 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
             None,
         )
         .map_err(err)?;
-    let mut src = source(args);
     let mut state = initial_state(args, config);
+    let mut src = source(args, &mut state);
     let mut snap = src.first_sample(state.interval_ms).clone();
     state.smooth_cpu(&snap, 0.0);
+    state.record_programs(&snap);
     let mut last_sample = Instant::now();
     let mut next_sample = last_sample + WARM_UP;
     let mut scene: Option<ui::Scene> = None;
@@ -400,6 +413,7 @@ fn event_loop(app: &mut tgk::App, args: &Args, config: &config::Config) -> Resul
             if !state.paused {
                 snap = src.sample().clone();
                 state.smooth_cpu(&snap, now.duration_since(last_sample).as_secs_f32());
+                state.record_programs(&snap);
                 last_sample = now;
                 state.update(Input::Tick, &snap);
                 service(&mut src, &mut state);
@@ -510,10 +524,22 @@ mod tests {
     #[test]
     fn heatmap_comes_from_the_flag_or_the_file() {
         let off = config::Config::default();
-        assert!(!initial_state(&run_args(&[]), &off).heatmap);
-        assert!(initial_state(&run_args(&["--heatmap"]), &off).heatmap);
+        assert_eq!(initial_state(&run_args(&[]), &off).cpu_view, CpuView::Graph);
+        assert_eq!(initial_state(&run_args(&["--heatmap"]), &off).cpu_view, CpuView::Heatmap);
         let file = config::Config { heatmap: true, ..config::Config::default() };
-        assert!(initial_state(&run_args(&[]), &file).heatmap);
+        assert_eq!(initial_state(&run_args(&[]), &file).cpu_view, CpuView::Heatmap);
+    }
+
+    #[test]
+    fn stacked_comes_from_the_flag_or_the_file_and_wins_over_heatmap() {
+        let off = config::Config::default();
+        assert_eq!(initial_state(&run_args(&["--stacked"]), &off).cpu_view, CpuView::Stacked);
+        assert_eq!(initial_state(&run_args(&["--stacked", "--heatmap"]), &off).cpu_view, CpuView::Stacked);
+        let file = config::Config { stacked: true, ..config::Config::default() };
+        assert_eq!(initial_state(&run_args(&[]), &file).cpu_view, CpuView::Stacked);
+        assert_eq!(initial_state(&run_args(&["--heatmap"]), &file).cpu_view, CpuView::Stacked);
+        let heat = config::Config { heatmap: true, ..config::Config::default() };
+        assert_eq!(initial_state(&run_args(&["--stacked"]), &heat).cpu_view, CpuView::Stacked);
     }
 
     #[test]

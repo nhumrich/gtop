@@ -24,6 +24,39 @@ fn wave(t: f32, period: f32, phase: f32) -> f32 {
     ((t / period + phase).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
 }
 
+/// A program that runs for a while and ends, so the history shows a program that is no longer there.
+const ENDING_PID: u32 = 2900;
+const ENDING_FROM: u32 = 270;
+const ENDING_TO: u32 = 325;
+const ENDS_AT: u32 = 330;
+
+/// A smooth bump of `width` samples that repeats every `period` samples, centred on `center`. 0..=1.
+fn pulse(t: f32, period: f32, center: f32, width: f32) -> f32 {
+    let d = (t - center).rem_euclid(period);
+    let d = if d > period / 2.0 { d - period } else { d };
+    if d.abs() >= width / 2.0 {
+        return 0.0;
+    }
+    0.5 + 0.5 * (std::f32::consts::PI * d / (width / 2.0)).cos()
+}
+
+/// Scripted peaks on top of the random drift, so the stacked view has shapes to read: a build that comes
+/// in waves, the language server that follows it, a model run, and a browser that bumps now and then.
+fn script(pid: u32, t: f32) -> f32 {
+    match pid {
+        2155 => 38.0 * pulse(t, 140.0, 75.0, 26.0),
+        2156 => 24.0 * pulse(t, 140.0, 78.0, 30.0),
+        2157 => 6.0 * pulse(t, 140.0, 64.0, 8.0),
+        2310 => 14.0 * pulse(t, 140.0, 100.0, 30.0),
+        4120 => 30.0 * pulse(t, 95.0, 40.0, 16.0),
+        2180 => 14.0 * pulse(t, 53.0, 20.0, 10.0),
+        2190 => 10.0 * pulse(t, 71.0, 50.0, 12.0),
+        2195 => 6.0 * pulse(t, 37.0, 10.0, 8.0),
+        ENDING_PID if (ENDING_FROM as f32..=ENDING_TO as f32).contains(&t) => 42.0 + 6.0 * wave(t, 5.0, 0.0),
+        _ => 0.0,
+    }
+}
+
 pub struct Demo {
     pub snap: Snapshot,
     t: u32,
@@ -33,6 +66,7 @@ pub struct Demo {
 }
 
 impl Demo {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::with(false)
     }
@@ -43,11 +77,18 @@ impl Demo {
         Self::with(true)
     }
 
+    #[cfg(test)]
     fn with(hostile: bool) -> Self {
+        Self::observed(hostile, &mut |_| {})
+    }
+
+    /// Like `new`, but tells `observe` about each of the samples that fill the history before the first one.
+    pub fn observed(hostile: bool, observe: &mut dyn FnMut(&Snapshot)) -> Self {
         let (snap, bases) = build(hostile);
         let mut demo = Self { snap, t: 0, rng: Rng::new(7), bases };
         for _ in 0..360 {
             demo.step();
+            observe(&demo.snap);
         }
         demo
     }
@@ -89,7 +130,25 @@ impl Demo {
         let s = &mut self.snap;
         let noise = |r: &mut Rng, a: f32| (r.next() - 0.5) * a;
 
-        let cpu = (18.0 + 55.0 * wave(t, 40.0, 0.0) + 15.0 * wave(t, 9.0, 2.0) + noise(&mut self.rng, 8.0)).clamp(2.0, 100.0);
+        if let (ENDS_AT, Some(i)) = (self.t, s.processes.iter().position(|p| p.pid == ENDING_PID)) {
+            s.processes.remove(i);
+            self.bases.remove(i);
+        }
+        for (i, p) in s.processes.iter_mut().enumerate() {
+            let w = wave(t, 7.0 + i as f32, i as f32 * 1.7);
+            let base = self.bases[i];
+            // A fast burst on top of the slow drift, so the row graphs show shapes within 16 samples.
+            let burst = wave(t, 0.9 + (i % 5) as f32 * 0.5, i as f32 * 2.1).powi(3);
+            p.cpu = (base * (0.5 + w) + base * 1.6 * burst + script(p.pid, t) + noise(&mut self.rng, 0.4)).clamp(0.0, 100.0);
+        }
+        // CPU the samples miss: processes that start and end between two samples.
+        let unsampled = 1.0 + 2.0 * wave(t, 13.0, 1.0) + 0.5 * self.rng.next();
+        let sum: f32 = s.processes.iter().map(|p| p.cpu).sum();
+        if sum + unsampled > 100.0 {
+            let k = (100.0 - unsampled) / sum;
+            s.processes.iter_mut().for_each(|p| p.cpu *= k);
+        }
+        let cpu = (s.processes.iter().map(|p| p.cpu).sum::<f32>() + unsampled).min(100.0);
         s.cpu.usage.push(cpu);
         // One core pinned, one busy core that hops every few samples, the rest quiet.
         let n = s.cpu.cores.len();
@@ -140,13 +199,6 @@ impl Demo {
 
         s.host.uptime_secs += 1;
         s.host.load = [f64::from(cpu / 100.0 * 14.0), f64::from(cpu / 100.0 * 12.0), 7.9];
-        for (i, p) in s.processes.iter_mut().enumerate() {
-            let w = wave(t, 7.0 + i as f32, i as f32 * 1.7);
-            let base = self.bases[i];
-            // A fast burst on top of the slow drift, so the row graphs show shapes within 16 samples.
-            let burst = wave(t, 0.9 + (i % 5) as f32 * 0.5, i as f32 * 2.1).powi(3);
-            p.cpu = (base * (0.5 + w) + base * 1.6 * burst + noise(&mut self.rng, 0.4)).clamp(0.0, 100.0);
-        }
     }
 }
 
@@ -184,7 +236,7 @@ const MACHINE: &[Row] = &[
     (814, 801, "postgres", "postgres: walwriter", "postgres", 11, 1, 0.0),
     (815, 801, "postgres", "postgres: autovacuum launcher", "postgres", 14, 1, 0.0),
     (830, 1, "ollama", "/usr/local/bin/ollama serve", "ollama", 640, 24, 0.5),
-    (4120, 830, "ollama", "/usr/local/bin/ollama runner --model /var/lib/ollama/blobs/sha256-6a0746a1 --port 41327", "ollama", 5800, 16, 4.0),
+    (4120, 830, "ollama", "/usr/local/bin/ollama runner --model /var/lib/ollama/blobs/sha256-6a0746a1 --port 41327", "ollama", 5800, 16, 1.2),
     (845, 1, "cupsd", "/usr/bin/cupsd -l", "root", 11, 2, 0.0),
     (851, 1, "bluetoothd", "/usr/lib/bluetooth/bluetoothd", "root", 7, 1, 0.0),
     (870, 1, "redis-server", "/usr/bin/redis-server 127.0.0.1:6379", "redis", 18, 5, 0.1),
@@ -202,16 +254,17 @@ const MACHINE: &[Row] = &[
     (2010, 2001, "zsh", "-zsh", "ada", 9, 1, 0.0),
     (2011, 2001, "zsh", "-zsh", "ada", 9, 1, 0.0),
     (2140, 2010, "cargo", "cargo build --release --workspace", "ada", 96, 3, 0.4),
-    (2155, 2140, "rustc", "rustc --crate-name otop --edition=2024 src/main.rs --crate-type bin -C opt-level=3", "ada", 1400, 14, 9.0),
-    (2156, 2140, "rustc", "rustc --crate-name tgk --edition=2024 src/lib.rs --crate-type lib", "ada", 820, 9, 5.5),
+    (2155, 2140, "rustc", "rustc --crate-name otop --edition=2024 src/main.rs --crate-type bin -C opt-level=3", "ada", 1400, 14, 0.6),
+    (2156, 2140, "rustc", "rustc --crate-name tgk --edition=2024 src/lib.rs --crate-type lib", "ada", 820, 9, 0.4),
     (2157, 2140, "cc", "cc -m64 -Wl,--as-needed -o target/release/build/ring-9c1d", "ada", 24, 1, 0.0),
+    (2900, 2011, "ffmpeg", "ffmpeg -i in.mkv -c:v libx265 out.mkv", "ada", 620, 18, 0.0),
     (2300, 2011, "nvim", "nvim src/ui/panels.rs", "ada", 180, 3, 0.1),
-    (2310, 2300, "rust-analyzer", "/home/ada/.rustup/toolchains/stable/bin/rust-analyzer", "ada", 1900, 22, 2.8),
+    (2310, 2300, "rust-analyzer", "/home/ada/.rustup/toolchains/stable/bin/rust-analyzer", "ada", 1900, 22, 0.6),
     (2320, 2011, "otop", "otop", "ada", 24, 4, 1.0),
     (2100, 1455, "firefox", "/usr/lib/firefox/firefox", "ada", 2600, 78, 1.6),
-    (2180, 2100, "Isolated Web Co", "/usr/lib/firefox/firefox -contentproc -isForBrowser 1 tab", "ada", 880, 24, 2.2),
-    (2190, 2100, "Isolated Web Co", "/usr/lib/firefox/firefox -contentproc -isForBrowser 2 tab", "ada", 640, 20, 1.4),
-    (2195, 2100, "Web Content", "/usr/lib/firefox/firefox -contentproc -isForBrowser 3 tab", "ada", 420, 18, 0.9),
+    (2180, 2100, "Isolated Web Co", "/usr/lib/firefox/firefox -contentproc -isForBrowser 1 tab", "ada", 880, 24, 0.8),
+    (2190, 2100, "Isolated Web Co", "/usr/lib/firefox/firefox -contentproc -isForBrowser 2 tab", "ada", 640, 20, 0.6),
+    (2195, 2100, "Web Content", "/usr/lib/firefox/firefox -contentproc -isForBrowser 3 tab", "ada", 420, 18, 0.4),
     (2200, 2100, "RDD Process", "/usr/lib/firefox/firefox -contentproc rdd", "ada", 60, 9, 0.1),
     (2205, 2100, "Socket Process", "/usr/lib/firefox/firefox -contentproc socket", "ada", 48, 7, 0.1),
     (2210, 2100, "Privileged Cont", "/usr/lib/firefox/firefox -contentproc -isForBrowser privileged", "ada", 260, 16, 0.3),
@@ -311,6 +364,22 @@ pub fn snapshot() -> Snapshot {
     Demo::hostile().snap
 }
 
+/// The hostile demo with its program history, in the stacked view. Two hostile names use a lot of CPU, so
+/// they get bands.
+#[cfg(test)]
+pub fn stacked_state() -> (Snapshot, super::state::State) {
+    let mut state = super::state::State::new(1000);
+    state.cpu_view = super::state::CpuView::Stacked;
+    let demo = Demo::observed(true, &mut |snap| {
+        let mut snap = snap.clone();
+        for p in snap.processes.iter_mut().filter(|p| p.pid == 5 || p.pid == 6) {
+            p.cpu = if p.pid == 5 { 12.0 } else { 9.0 };
+        }
+        state.record_programs(&snap);
+    });
+    (demo.snap, state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +405,66 @@ mod tests {
         assert!((0..24).filter(|i| *i != PINNED && hot(*i) > 0).count() >= 5, "the load visits several cores");
         assert!((0..24).filter(|i| *i != PINNED).any(|i| mean(i) < 20.0));
         assert_eq!(s.cpu.core_history[3].last(), s.cpu.cores[3]);
+    }
+
+    fn observe(hostile: bool) -> (Demo, Vec<Snapshot>) {
+        let mut seen = Vec::new();
+        let demo = Demo::observed(hostile, &mut |s| seen.push(s.clone()));
+        (demo, seen)
+    }
+
+    #[test]
+    fn the_total_is_the_sum_of_the_processes_plus_a_small_unsampled_part() {
+        let (mut demo, mut seen) = observe(false);
+        for _ in 0..40 {
+            seen.push(demo.sample().clone());
+        }
+        assert_eq!(seen.len(), 400);
+        for (i, s) in seen.iter().enumerate() {
+            let sum: f32 = s.processes.iter().map(|p| p.cpu).sum();
+            let total = s.cpu.usage.last();
+            assert!(sum <= total + 1e-3 && total <= 100.0, "sample {i}: processes {sum}, total {total}");
+            if total < 99.9 {
+                assert!((0.9..=4.1).contains(&(total - sum)), "sample {i}: unsampled part {}", total - sum);
+            }
+        }
+    }
+
+    #[test]
+    fn the_observer_sees_every_prefill_step_and_nothing_else_changes_the_count() {
+        let (demo, seen) = observe(false);
+        assert_eq!(seen.len(), 360);
+        assert_eq!(seen.last().map(|s| s.cpu.usage.last()), Some(demo.snap.cpu.usage.last()));
+    }
+
+    #[test]
+    fn a_program_has_ended_but_shows_in_the_history() {
+        let (demo, seen) = observe(false);
+        assert!(demo.snap.processes.iter().all(|p| p.name != "ffmpeg"), "gone at the end");
+        let busy: Vec<usize> = seen.iter().enumerate().filter(|(_, s)| s.processes.iter().any(|p| p.name == "ffmpeg" && p.cpu > 20.0)).map(|(i, _)| i).collect();
+        assert!(busy.len() > 30, "{busy:?}");
+        assert!(*busy.last().unwrap() < 340);
+    }
+
+    #[test]
+    fn programs_peak_at_different_times_in_the_history() {
+        let (demo, seen) = observe(false);
+        let mut programs = crate::ui::programs::Programs::default();
+        seen.iter().for_each(|s| programs.record(&s.processes));
+        let stack = programs.stack(&demo.snap.cpu.usage, 360);
+        assert_eq!(stack.bands.len(), crate::ui::programs::BANDS);
+        let peak = |b: &crate::ui::programs::Band| b.values.iter().enumerate().fold((0, 0.0f32), |m, (i, v)| if *v > m.1 { (i, *v) } else { m });
+        let mut at: Vec<usize> = stack.bands.iter().map(|b| peak(b).0).collect();
+        at.sort_unstable();
+        at.dedup();
+        assert!(at.len() >= 4, "bands peak at {at:?}");
+        assert!(stack.bands.iter().all(|b| peak(b).1 > 8.0), "every band has a clear peak");
+        assert!(stack.bands.iter().any(|b| b.name == "ffmpeg"));
+        assert!(stack.unknown.iter().all(|v| *v == 0.0), "the demo recorded every sample");
+        for i in 0..stack.total.len() {
+            let sum: f32 = stack.bands.iter().map(|b| b.values[i]).sum::<f32>() + stack.other[i];
+            assert!((sum - stack.total[i]).abs() < 1e-2);
+        }
     }
 
     #[test]

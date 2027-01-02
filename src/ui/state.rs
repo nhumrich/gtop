@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use super::tree;
+use super::{programs, tree};
 use crate::sample::{Details, Process, Series, Snapshot};
 
 pub const INTERVALS_MS: [u32; 7] = [250, 500, 1000, 1500, 2000, 3000, 5000];
@@ -13,6 +13,15 @@ const WHEEL_LINES: i32 = 3;
 const CPU_SMOOTHING_SECS: f32 = 10.0;
 /// Samples of CPU history per process: the row graph is 8 cells wide, two samples per cell.
 pub const CPU_TRAIL: usize = 16;
+
+/// The CPU card shows one of these. `h` and `s` each switch to their view, or back to the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuView {
+    #[default]
+    Graph,
+    Heatmap,
+    Stacked,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -134,8 +143,10 @@ pub struct State {
     trail: HashMap<u32, (u64, Vec<f32>)>,
     /// Show process CPU as a share of one core, so it can pass 100.
     pub per_core: bool,
-    /// Draw the CPU card as a per-core heatmap.
-    pub heatmap: bool,
+    /// What the CPU card draws under its title.
+    pub cpu_view: CpuView,
+    /// CPU by program over time, recorded at every sample, also while the stacked view is not shown.
+    pub programs: programs::Programs,
     /// Folded branches, by pid and start time so a reused pid does not inherit the fold.
     collapsed: HashMap<u32, u64>,
     refresh: bool,
@@ -166,7 +177,8 @@ impl State {
             smooth: HashMap::new(),
             trail: HashMap::new(),
             per_core: false,
-            heatmap: false,
+            cpu_view: CpuView::Graph,
+            programs: programs::Programs::default(),
             collapsed: HashMap::new(),
             refresh: false,
             anchor: 0,
@@ -206,6 +218,11 @@ impl State {
     #[cfg(test)]
     fn smooth_len(&self) -> usize {
         self.smooth.len()
+    }
+
+    /// Adds the processes of one new sample to the CPU-by-program history. Call it with every `smooth_cpu`.
+    pub fn record_programs(&mut self, snap: &Snapshot) {
+        self.programs.record(&snap.processes);
     }
 
     /// Folds one sample into the averages. `dt` is the real time since the last one, in seconds.
@@ -521,7 +538,8 @@ impl State {
             }
             Input::Char('b') => self.toggle_boxes(),
             Input::Char('i') => self.per_core = !self.per_core,
-            Input::Char('h') => self.heatmap = !self.heatmap,
+            Input::Char('h') => self.cpu_view = if self.cpu_view == CpuView::Heatmap { CpuView::Graph } else { CpuView::Heatmap },
+            Input::Char('s') => self.cpu_view = if self.cpu_view == CpuView::Stacked { CpuView::Graph } else { CpuView::Stacked },
             Input::Char('[') => self.fold(snap, true),
             Input::Char(']') => self.fold(snap, false),
             Input::Char('/') => self.mode = Mode::Filter,
@@ -1428,15 +1446,51 @@ mod tests {
     fn h_toggles_the_heatmap_and_does_nothing_in_the_filter() {
         let s = family();
         let mut st = State::new(1000);
-        assert!(!st.heatmap);
+        assert_eq!(st.cpu_view, CpuView::Graph);
         st.update(Input::Char('h'), &s);
-        assert!(st.heatmap);
+        assert_eq!(st.cpu_view, CpuView::Heatmap);
         st.update(Input::Char('h'), &s);
-        assert!(!st.heatmap);
+        assert_eq!(st.cpu_view, CpuView::Graph);
         st.update(Input::Char('/'), &s);
         st.update(Input::Char('h'), &s);
-        assert!(!st.heatmap);
+        assert_eq!(st.cpu_view, CpuView::Graph);
         assert_eq!(st.filter, "h");
+    }
+
+    #[test]
+    fn s_toggles_the_stacked_view_and_does_nothing_in_the_filter() {
+        let s = family();
+        let mut st = State::new(1000);
+        st.update(Input::Char('s'), &s);
+        assert_eq!(st.cpu_view, CpuView::Stacked);
+        st.update(Input::Char('s'), &s);
+        assert_eq!(st.cpu_view, CpuView::Graph);
+        st.update(Input::Char('/'), &s);
+        st.update(Input::Char('s'), &s);
+        assert_eq!(st.cpu_view, CpuView::Graph);
+        assert_eq!(st.filter, "s");
+    }
+
+    #[test]
+    fn only_one_cpu_view_is_active_and_each_key_goes_to_its_own_view() {
+        let s = family();
+        let mut st = State::new(1000);
+        st.update(Input::Char('h'), &s);
+        st.update(Input::Char('s'), &s);
+        assert_eq!(st.cpu_view, CpuView::Stacked);
+        st.update(Input::Char('h'), &s);
+        assert_eq!(st.cpu_view, CpuView::Heatmap);
+        st.update(Input::Char('s'), &s);
+        assert_eq!(st.cpu_view, CpuView::Stacked);
+    }
+
+    #[test]
+    fn every_sample_adds_one_entry_to_the_program_history_even_when_the_view_is_off() {
+        let s = family();
+        let mut st = State::new(1000);
+        st.record_programs(&s);
+        st.record_programs(&s);
+        assert_eq!(st.programs.len(), 2);
     }
 
     #[test]

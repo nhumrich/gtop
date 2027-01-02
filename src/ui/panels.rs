@@ -6,7 +6,8 @@ use super::boxes;
 use super::tree;
 use super::format;
 use super::layout;
-use super::state::{Hit, Mode, SortKey, State};
+use super::programs;
+use super::state::{CpuView, Hit, Mode, SortKey, State};
 use super::theme::Rgb;
 use crate::sample::{Disk, Gpu, Series, Snapshot};
 
@@ -94,6 +95,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
             ("[ ]", "fold"),
             ("i", "per-core"),
             ("h", "heatmap"),
+            ("s", "stacked"),
             ("x", "term"),
             ("X", "kill"),
             ("space", "pause"),
@@ -116,7 +118,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
         "x" => 7,
         "X" => 8,
         "i" => 9,
-        "h" => 9,
+        "h" | "s" => 9,
         "[ ]" => 10,
         "space" => 11,
         _ => 12,
@@ -150,7 +152,7 @@ pub fn footer(cv: &mut Canvas, r: Rect, state: &State) {
     }
 }
 
-pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot, heatmap: bool) {
+pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) {
     let c = content(card);
     cv.clip = c;
     if c.rows == 0 {
@@ -182,7 +184,12 @@ pub fn cpu(cv: &mut Canvas, card: Rect, snap: &Snapshot, heatmap: bool) {
     }
     cv.segs_right(c.right(), row, &right_segs);
 
-    if heatmap && heat_view(cv, c, cpu) {
+    let drawn = match state.cpu_view {
+        CpuView::Graph => false,
+        CpuView::Heatmap => heat_view(cv, c, cpu),
+        CpuView::Stacked => stacked_view(cv, c, cpu, &state.programs),
+    };
+    if drawn {
         return;
     }
     let n = cpu.cores.len();
@@ -219,6 +226,68 @@ fn heat_labels(strips: &[draw::Strip], y0: u32, ch: f32, rows: &std::ops::Range<
         return rows.clone().step_by(2).filter_map(|row| at(row).map(|s| (s.first, row))).collect();
     }
     strips.iter().map(|s| (s.first, heat_row(s, y0, ch, rows))).collect()
+}
+
+/// Width of one legend entry: mark, name, percent.
+const LEGEND_ENTRY: u16 = 22;
+
+/// CPU by program under the title row: a stacked graph, and a legend where the core bars would be.
+/// False, drawing nothing, when the card is too small for it.
+fn stacked_view(cv: &mut Canvas, c: Rect, cpu: &crate::sample::Cpu, programs: &programs::Programs) -> bool {
+    let body = c.rows.saturating_sub(1);
+    if body < 4 || c.cols < 16 {
+        return false;
+    }
+    let t = cv.theme.clone();
+    let w = f32::from(c.cols) * cv.cw;
+    let stack = programs.stack(&cpu.usage, cv.graph_cells(w));
+    let n = stack.total.len();
+    if n == 0 {
+        return false;
+    }
+    let newest = |v: &[f32]| v.last().copied().filter(|_| stack.total[n - 1].is_finite());
+
+    struct Entry {
+        color: Rgb,
+        name: String,
+        value: Option<f32>,
+    }
+    let mut entries: Vec<Entry> = stack.bands.iter().map(|b| Entry { color: t.bands[b.slot], name: b.name.clone(), value: newest(&b.values) }).collect();
+    entries.push(Entry { color: t.other, name: "other".into(), value: newest(&stack.other) });
+    if stack.unknown.iter().any(|v| *v > 0.0) {
+        entries.push(Entry { color: t.unknown, name: "not recorded".into(), value: None });
+    }
+    let per_row = usize::from((c.cols / LEGEND_ENTRY).max(1)).min(entries.len());
+    let max_legend = usize::from(body - 3);
+    entries.truncate(per_row * max_legend);
+    let legend_rows = entries.len().div_ceil(per_row) as u16;
+    let graph_rows = body - legend_rows;
+
+    let (x, y) = cv.px(c.col, c.row + 1);
+    let h = f32::from(graph_rows) * cv.ch - gap(cv);
+    cv.grid(x, y, w, h);
+    let gapped = |v: &[f32]| -> Vec<f32> { v.iter().zip(&stack.total).map(|(v, t)| if t.is_finite() { v / 100.0 } else { f32::NAN }).collect() };
+    let mut layers: Vec<(Rgb, Vec<f32>)> = vec![(t.unknown, gapped(&stack.unknown))];
+    layers.extend(stack.bands.iter().map(|b| (t.bands[b.slot], gapped(&b.values))));
+    layers.push((t.other, gapped(&stack.other)));
+    let refs: Vec<(Rgb, &[f32])> = layers.iter().map(|(c, v)| (*c, v.as_slice())).collect();
+    cv.stacked(x, y, w, h, &refs);
+
+    let cell_w = c.cols / per_row as u16;
+    for (i, e) in entries.iter().enumerate() {
+        let col = c.col + (i % per_row) as u16 * cell_w;
+        let row = c.row + 1 + graph_rows + (i / per_row) as u16;
+        let (mx, my) = cv.px(col, row);
+        cv.fill_rrect(mx + cv.cw * 0.1, my + cv.ch * 0.3, cv.cw * 0.8, cv.ch * 0.4, 2.0 * cv.s, e.color, 1.0);
+        let pct = e.value.map(format::percent).unwrap_or_default();
+        let pct_w = if pct.is_empty() { 0 } else { 4 };
+        let name_room = cell_w.saturating_sub(2 + pct_w + 1);
+        cv.put_fit(col + 2, row, name_room, &e.name, cv.style(t.fg));
+        if !pct.is_empty() {
+            cv.put_right(col + cell_w.saturating_sub(1), row, 4, &pct, cv.style(t.dim));
+        }
+    }
+    true
 }
 
 /// Per-core heatmap under the title row. False, drawing nothing, when the card is too small for it.
@@ -981,6 +1050,7 @@ pub fn help(cv: &mut Canvas, screen: Rect) {
         ("[ ]", "fold or unfold a tree branch"),
         ("i", "CPU per machine or per core"),
         ("h", "CPU card: graph or per-core heatmap"),
+        ("s", "CPU card: graph or CPU by program"),
         ("/", "filter (Enter keeps, Esc clears)"),
         ("x", "send TERM to selection"),
         ("X", "send KILL to selection"),
