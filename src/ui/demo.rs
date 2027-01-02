@@ -66,11 +66,6 @@ pub struct Demo {
 }
 
 impl Demo {
-    #[cfg(test)]
-    pub fn new() -> Self {
-        Self::with(false)
-    }
-
     /// The same machine plus names that try to break the drawing.
     #[cfg(test)]
     pub fn hostile() -> Self {
