@@ -1,6 +1,6 @@
-# otop
+# Over-the-top Top
 
-otop is a system monitor for the terminal. The name is short for "over the top". It shows CPU, memory, GPU, network, disks and processes in one calm screen.
+otop is a system monitor for the terminal. It shows CPU, memory, GPU, network, disks and processes in one calm screen.
 
 otop uses tgk. tgk draws graphs as pixels behind sharp terminal text. The result looks like a small desktop app inside the terminal.
 
