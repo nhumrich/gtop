@@ -752,6 +752,16 @@ fn columns(width: u16) -> Vec<Column> {
     out
 }
 
+/// Boxes follow the sort: CPU when sorted by CPU, memory otherwise.
+fn boxes_metric(state: &State, snap: &Snapshot) -> boxes::Metric {
+    if state.sort == SortKey::Cpu {
+        let scale = if state.per_core { snap.cpu.cores.len().max(1) as f32 } else { 1.0 };
+        boxes::Metric::Cpu { scale }
+    } else {
+        boxes::Metric::Memory
+    }
+}
+
 pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usize {
     let c = content(card);
     cv.clip = c;
@@ -770,7 +780,10 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         format!("{shown} of {}", snap.processes.len())
     };
     let mode = if boxed {
-        "   boxes"
+        match boxes_metric(state, snap) {
+            boxes::Metric::Memory => "   boxes   memory",
+            boxes::Metric::Cpu { .. } => "   boxes   cpu",
+        }
     } else if state.tree {
         "   tree"
     } else {
@@ -795,8 +808,9 @@ pub fn table(cv: &mut Canvas, card: Rect, snap: &Snapshot, state: &State) -> usi
         }
     }
     if boxed {
-        let groups = boxes::group(&state.matching(snap));
-        boxes::draw(cv, Rect::new(c.col, c.row + 1, c.cols, c.rows - 1), groups, snap.memory.total);
+        let metric = boxes_metric(state, snap);
+        let groups = boxes::group(&state.matching(snap), metric, &|p| state.lazy_cpu(p));
+        boxes::draw(cv, Rect::new(c.col, c.row + 1, c.cols, c.rows - 1), groups, snap.memory.total, metric);
         return 0;
     }
     if c.rows < 2 {
@@ -938,7 +952,7 @@ pub fn help(cv: &mut Canvas, screen: Rect) {
         ("C", "CPU sort: lazy (smoothed) or direct"),
         ("Enter", "open or close process details"),
         ("t", "list or process tree"),
-        ("b", "memory boxes, one per program"),
+        ("b", "boxes, one per program, by CPU or memory"),
         ("[ ]", "fold or unfold a tree branch"),
         ("i", "CPU per machine or per core"),
         ("h", "CPU card: graph or per-core heatmap"),

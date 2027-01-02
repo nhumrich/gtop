@@ -25,7 +25,7 @@ Options:
   --snapshot <file.svg>  write one frame as SVG and exit
   --size <COLSxROWS>     size for --snapshot (default 160x45)
   --tree                 start in the process tree
-  --boxes                start in the memory treemap
+  --boxes                start in the treemap (by CPU or memory, as the sort)
   --per-core             show process CPU as a share of one core
   --heatmap              show the CPU card as a per-core heatmap
   --details              open the detail pane of the first row in --snapshot

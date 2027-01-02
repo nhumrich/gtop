@@ -133,6 +133,17 @@ mod tests {
         let mut boxed_filter = State::new(1000);
         boxed_filter.boxes = true;
         boxed_filter.filter = "a".into();
+        let (mut cpu_boxes, mut cpu_filter, mut cpu_core) = (State::new(1000), State::new(1000), State::new(1000));
+        for state in [&mut cpu_boxes, &mut cpu_filter, &mut cpu_core] {
+            state.boxes = true;
+            state.sort = state::SortKey::Cpu;
+        }
+        cpu_filter.filter = "a".into();
+        cpu_core.per_core = true;
+        let mut idle = snap.clone();
+        for p in &mut idle.processes {
+            p.cpu = 0.0;
+        }
         for state in [&mut tree, &mut tree_core] {
             for key in ['t', 'i', '['] {
                 state.update(state::Input::Char(key), &snap);
@@ -149,9 +160,11 @@ mod tests {
                     continue;
                 }
                 check_text(&scene(cols, rows, &plain));
-                for state in [&open, &gone, &tree, &tree_core, &boxed, &boxed_filter] {
+                for state in [&open, &gone, &tree, &tree_core, &boxed, &boxed_filter, &cpu_boxes, &cpu_filter, &cpu_core] {
                     check_text(&render(&snap, state, (cols, rows), (10, 20), &theme));
                 }
+                check_text(&render(&idle, &cpu_boxes, (cols, rows), (10, 20), &theme));
+                check_text(&render(&few, &cpu_core, (cols, rows), (10, 20), &theme));
                 check_text(&render(&snap, &heat, (cols, rows), (10, 20), &theme));
                 check_text(&render(&few, &heat, (cols, rows), (10, 20), &theme));
                 check_text(&render(&Snapshot::default(), &heat, (cols, rows), (10, 20), &theme));
@@ -176,6 +189,53 @@ mod tests {
         assert!(!s.text.iter().any(|r| r.text.starts_with("PID")), "no list header");
         assert!(!s.hits.iter().any(|(_, h)| matches!(h, Hit::Row(_) | Hit::Header(_))));
         assert!(s.text.iter().any(|r| r.style.bold && r.text.chars().any(char::is_alphabetic)), "box names");
+    }
+
+    fn cpu_boxes_scene(snap: &Snapshot, per_core: bool) -> Scene {
+        let mut state = State::new(1000);
+        state.boxes = true;
+        state.sort = state::SortKey::Cpu;
+        state.per_core = per_core;
+        state.set_boxes_room(table_fit(160, 45, snap, false).boxes);
+        render(snap, &state, (160, 45), (10, 20), &Theme::new(None, None))
+    }
+
+    #[test]
+    fn the_title_names_the_size_of_the_boxes() {
+        let (s, _) = boxes_scene(160, 45);
+        assert!(s.text.iter().any(|r| r.text.contains("boxes   memory")));
+        let s = cpu_boxes_scene(&demo::snapshot(), false);
+        assert!(s.text.iter().any(|r| r.text.contains("boxes   cpu")));
+        assert!(!s.text.iter().any(|r| r.text.contains("cpu lazy") || r.text.contains("cpu direct")));
+    }
+
+    #[test]
+    fn cpu_boxes_print_percents_and_all_idle_gives_one_more_box() {
+        let snap = demo::snapshot();
+        let s = cpu_boxes_scene(&snap, false);
+        assert!(s.text.iter().any(|r| r.text.ends_with('%') || r.text.contains("% \u{d7}")), "cpu percent in a box");
+        let mut idle = snap.clone();
+        for p in &mut idle.processes {
+            p.cpu = 0.0;
+        }
+        let s = cpu_boxes_scene(&idle, false);
+        assert!(s.text.iter().any(|r| r.text.ends_with(" more")));
+        let card = layout::plan(160, 45, &idle).table().expect("table");
+        let c = panels::content(card);
+        let area = Rect::new(c.col, c.row + 1, c.cols, c.rows - 1);
+        let names = s.text.iter().filter(|r| r.style.bold && r.row >= area.row && r.row < area.bottom() && r.col >= area.col);
+        assert_eq!(names.filter(|r| !r.text.ends_with(" more")).count(), 0, "only the more box");
+    }
+
+    #[test]
+    fn sort_keys_switch_the_boxes_while_they_show() {
+        let snap = demo::snapshot();
+        let (_, mut state) = boxes_scene(160, 45);
+        assert!(state.boxes_shown() && state.sort == state::SortKey::Mem);
+        state.update(state::Input::Char('c'), &snap);
+        assert!(state.boxes_shown() && state.sort == state::SortKey::Cpu);
+        state.update(state::Input::Char('m'), &snap);
+        assert!(state.boxes_shown() && state.sort == state::SortKey::Mem);
     }
 
     #[test]

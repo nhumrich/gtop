@@ -1,4 +1,4 @@
-//! Memory treemap: one box per program, area by summed memory. Pure grouping and layout on a cell grid,
+//! Treemap: one box per program, area by summed memory or summed CPU. Pure grouping and layout on a cell grid,
 //! then drawing.
 
 use std::collections::HashMap;
@@ -16,10 +16,21 @@ const MIN_BOX: (u16, u16) = (7, 2);
 /// Groups laid out before the rest merge at once, to bound the work on huge process tables.
 const MAX_GROUPS: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the area of a box shows. `scale` turns the CPU of a process into the percent the list prints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Metric {
+    Memory,
+    Cpu { scale: f32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Group {
     pub name: String,
+    /// What the layout sizes by: bytes, or hundredths of a percent of one core.
+    pub weight: u64,
     pub memory: u64,
+    /// Summed CPU as the process list has it, before any per-core scale.
+    pub cpu: f32,
     pub procs: usize,
     /// Programs in the box: 1, or more in the merged box.
     pub programs: usize,
@@ -27,7 +38,7 @@ pub struct Group {
     pub merged: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tile {
     pub group: Group,
     pub rect: Rect,
@@ -51,25 +62,62 @@ pub fn program(p: &Process) -> String {
     format::clean(p.name.split('/').next().unwrap_or(""))
 }
 
-/// Groups by program, largest memory first, ties by name. Groups with no memory drop out.
-pub fn group(procs: &[&Process]) -> Vec<Group> {
+/// Groups by program, biggest first, ties by name. In memory mode groups with no memory drop out. In CPU
+/// mode groups that show as 0.0 go into one "N more" box at the end, so no program is lost.
+pub fn group(procs: &[&Process], metric: Metric, cpu_of: &dyn Fn(&Process) -> f32) -> Vec<Group> {
     let mut by: HashMap<String, Group> = HashMap::new();
     for p in procs {
         let name = program(p);
-        let g = by.entry(name.clone()).or_insert(Group { name, memory: 0, procs: 0, programs: 1, merged: false });
+        let g = by.entry(name.clone()).or_insert(Group {
+            name,
+            weight: 0,
+            memory: 0,
+            cpu: 0.0,
+            procs: 0,
+            programs: 1,
+            merged: false,
+        });
         g.memory = g.memory.saturating_add(p.memory);
+        g.cpu += cpu_of(p).max(0.0);
         g.procs += 1;
     }
-    let mut out: Vec<Group> = by.into_values().filter(|g| g.memory > 0).collect();
-    out.sort_by(|a, b| b.memory.cmp(&a.memory).then_with(|| a.name.cmp(&b.name)));
+    let mut out: Vec<Group> = by.into_values().collect();
+    match metric {
+        Metric::Memory => {
+            out.retain(|g| g.memory > 0);
+            for g in &mut out {
+                g.weight = g.memory;
+            }
+        }
+        Metric::Cpu { .. } => {
+            for g in &mut out {
+                g.weight = (g.cpu * 100.0).round() as u64;
+            }
+        }
+    }
+    out.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.name.cmp(&b.name)));
+    if let Metric::Cpu { scale } = metric {
+        let live = out.iter().position(|g| cpu_text(g.cpu, scale) == "0.0").unwrap_or(out.len());
+        if live < out.len() {
+            let tail = merge(&out.split_off(live));
+            out.push(tail);
+        }
+    }
     out
+}
+
+/// The CPU percent as the list prints it.
+fn cpu_text(cpu: f32, scale: f32) -> String {
+    format!("{:.1}", (cpu * scale).clamp(0.0, 9999.9))
 }
 
 fn merge(tail: &[Group]) -> Group {
     let count: usize = tail.iter().map(|g| g.programs).sum();
     Group {
         name: format!("{count} more"),
+        weight: tail.iter().map(|g| g.weight).sum(),
         memory: tail.iter().map(|g| g.memory).sum(),
+        cpu: tail.iter().map(|g| g.cpu).sum(),
         procs: tail.iter().map(|g| g.procs).sum(),
         programs: count,
         merged: true,
@@ -85,7 +133,8 @@ pub fn tiles(groups: Vec<Group>, area: Rect, aspect: f32) -> Vec<Tile> {
         groups.push(tail);
     }
     loop {
-        let weights: Vec<u64> = groups.iter().map(|g| g.memory).collect();
+        // A zero weight would divide by zero in the layout.
+        let weights: Vec<u64> = groups.iter().map(|g| g.weight.max(1)).collect();
         let rects = place(&weights, area, aspect);
         let small = rects.iter().any(|r| r.cols < MIN_BOX.0 || r.rows < MIN_BOX.1);
         if !small || groups.len() <= 1 {
@@ -172,19 +221,31 @@ fn place(weights: &[u64], area: Rect, aspect: f32) -> Vec<Rect> {
 }
 
 /// Tint of a box: stronger for a bigger share of the biggest box, and never so strong that text fails contrast.
-pub fn tint(theme: &Theme, share: f32) -> Rgb {
-    theme.card.mix(theme.mem, 0.14 + 0.24 * share.clamp(0.0, 1.0).sqrt())
+pub fn tint(theme: &Theme, share: f32, metric: Metric) -> Rgb {
+    let color = match metric {
+        Metric::Memory => theme.mem,
+        Metric::Cpu { .. } => theme.cpu,
+    };
+    theme.card.mix(color, 0.14 + 0.24 * share.clamp(0.0, 1.0).sqrt())
 }
 
-/// Memory and count, dropping the count, then the precision, before the text needs an ellipsis.
-fn size_text(g: &Group, width: u16) -> String {
+/// The size and count, dropping the count, then the precision, before the text needs an ellipsis.
+fn size_text(g: &Group, width: u16, metric: Metric) -> String {
     let count = if g.procs > 1 && !g.merged { format!(" \u{d7}{}", g.procs) } else { String::new() };
-    for text in [format!("{}{count}", format::bytes(g.memory)), format::bytes(g.memory), format::bytes_short(g.memory)] {
-        if tgk::TextLayer::width_of(&text) <= width {
-            return text;
+    let texts = match metric {
+        Metric::Memory => [format!("{}{count}", format::bytes(g.memory)), format::bytes(g.memory), format::bytes_short(g.memory)],
+        Metric::Cpu { scale } => {
+            let pct = cpu_text(g.cpu, scale);
+            [format!("{pct}%{count}"), format!("{pct}%"), format!("{:.0}%", (g.cpu * scale).clamp(0.0, 9999.9))]
+        }
+    };
+    for text in &texts {
+        if tgk::TextLayer::width_of(text) <= width {
+            return text.clone();
         }
     }
-    format::bytes_short(g.memory)
+    let [.., last] = texts;
+    last
 }
 
 /// Rows above the text.
@@ -197,21 +258,21 @@ fn share_text(memory: u64, total: u64) -> String {
     if pct < 1.0 { "<1%".into() } else { format::percent(pct) }
 }
 
-pub fn draw(cv: &mut Canvas, area: Rect, groups: Vec<Group>, total: u64) {
+pub fn draw(cv: &mut Canvas, area: Rect, groups: Vec<Group>, total: u64, metric: Metric) {
     if area.is_empty() {
         return;
     }
     cv.clip = area;
     let t = cv.theme.clone();
     let (name_style, text_style) = (cv.bold(t.fg), cv.style(t.fg));
-    let top = groups.first().map_or(1, |g| g.memory.max(1));
+    let top = groups.first().map_or(1, |g| g.weight.max(1));
     let (gap, radius) = (1.5 * cv.s, 5.0 * cv.s);
     let aspect = cv.ch / cv.cw;
     for tile in tiles(groups, area, aspect) {
         let (r, g) = (tile.rect, &tile.group);
         let (x, y) = cv.px(r.col, r.row);
         // The merged box is not one program, so its size must not make it stand out.
-        let fill = if g.merged { t.card.mix(t.fg, 0.08) } else { tint(&t, g.memory as f32 / top as f32) };
+        let fill = if g.merged { t.card.mix(t.fg, 0.08) } else { tint(&t, g.weight as f32 / top as f32, metric) };
         cv.fill_rrect(
             x + gap,
             y + gap,
@@ -227,13 +288,20 @@ pub fn draw(cv: &mut Canvas, area: Rect, groups: Vec<Group>, total: u64) {
             continue;
         }
         cv.put_fit(inner.col, inner.row, inner.cols, &g.name, name_style);
-        let size = size_text(g, inner.cols);
+        let size = size_text(g, inner.cols, metric);
         if inner.rows >= 2 {
             cv.put_fit(inner.col, inner.row + 1, inner.cols, &size, text_style);
         }
-        if inner.rows >= 3 && total > 0 {
-            let pct = share_text(g.memory, total);
-            cv.put_fit(inner.col, inner.row + 2, inner.cols, &pct, text_style);
+        if inner.rows >= 3 {
+            // The size line shows the sorted metric; this line shows the other one.
+            let extra = match metric {
+                Metric::Memory if total > 0 => Some(share_text(g.memory, total)),
+                Metric::Memory => None,
+                Metric::Cpu { .. } => Some(format::bytes(g.memory)),
+            };
+            if let Some(extra) = extra {
+                cv.put_fit(inner.col, inner.row + 2, inner.cols, &extra, text_style);
+            }
         }
     }
 }
@@ -243,6 +311,10 @@ mod tests {
     use super::*;
 
     fn proc(pid: u32, name: &str, command: &str, memory: u64) -> Process {
+        cpu_proc(pid, name, command, memory, 0.0)
+    }
+
+    fn cpu_proc(pid: u32, name: &str, command: &str, memory: u64, cpu: f32) -> Process {
         Process {
             pid,
             parent: None,
@@ -250,7 +322,7 @@ mod tests {
             name: name.into(),
             command: command.into(),
             user: "u".into(),
-            cpu: 0.0,
+            cpu,
             memory,
             threads: 1,
         }
@@ -298,10 +370,90 @@ mod tests {
             proc(5, "z", "/bin/z", 0),
         ];
         let refs: Vec<&Process> = ps.iter().collect();
-        let g = group(&refs);
+        let g = group(&refs, Metric::Memory, &|p| p.cpu);
         let names: Vec<&str> = g.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "firefox"]);
         assert_eq!((g[2].memory, g[2].procs), (500, 2));
+    }
+
+    fn by_cpu(ps: &[Process], scale: f32) -> Vec<Group> {
+        let refs: Vec<&Process> = ps.iter().collect();
+        group(&refs, Metric::Cpu { scale }, &|p| p.cpu)
+    }
+
+    #[test]
+    fn cpu_groups_sum_by_program_and_sort_by_cpu_then_name() {
+        let ps = [
+            cpu_proc(1, "x", "/usr/lib/firefox/firefox -contentproc", 300, 30.0),
+            cpu_proc(2, "firefox", "/usr/lib/firefox/firefox", 200, 12.5),
+            cpu_proc(3, "b", "/bin/b", 1, 42.5),
+            cpu_proc(4, "a", "/bin/a", 1, 42.5),
+            cpu_proc(5, "z", "/bin/z", 0, 5.0),
+        ];
+        let g = by_cpu(&ps, 1.0);
+        let names: Vec<&str> = g.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "firefox", "z"]);
+        assert_eq!((g[2].procs, g[2].memory), (2, 500));
+        assert!((g[2].cpu - 42.5).abs() < 1e-3);
+        assert_eq!(g[0].weight, g[1].weight);
+    }
+
+    #[test]
+    fn idle_programs_join_the_more_box_and_keep_their_memory() {
+        let ps = [
+            cpu_proc(1, "busy", "/bin/busy", 10, 50.0),
+            cpu_proc(2, "idle1", "/bin/idle1", 20, 0.04),
+            cpu_proc(3, "idle2", "/bin/idle2", 30, 0.0),
+            cpu_proc(4, "warm", "/bin/warm", 40, 0.05),
+        ];
+        let g = by_cpu(&ps, 1.0);
+        let names: Vec<&str> = g.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["busy", "warm", "2 more"]);
+        let more = g.last().unwrap();
+        assert!(more.merged && more.programs == 2 && more.procs == 2 && more.memory == 50);
+    }
+
+    #[test]
+    fn per_core_scale_decides_what_is_idle() {
+        let ps = [cpu_proc(1, "a", "/bin/a", 1, 0.02), cpu_proc(2, "b", "/bin/b", 1, 10.0)];
+        assert_eq!(by_cpu(&ps, 1.0).len(), 2);
+        assert!(by_cpu(&ps, 1.0)[1].merged);
+        let g = by_cpu(&ps, 8.0);
+        assert_eq!(g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        assert!(!g[1].merged, "0.02 x 8 shows as 0.2");
+    }
+
+    #[test]
+    fn all_idle_gives_one_more_box_and_lays_out() {
+        let ps = [cpu_proc(1, "a", "/bin/a", 5, 0.0), cpu_proc(2, "b", "/bin/b", 6, 0.01)];
+        let g = by_cpu(&ps, 1.0);
+        assert_eq!(g.len(), 1);
+        assert!(g[0].merged && g[0].name == "2 more");
+        let area = Rect::new(0, 0, 40, 10);
+        let t = tiles(g, area, 2.0);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].rect, area);
+        assert!(by_cpu(&[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn zero_weights_do_not_break_the_layout() {
+        let area = Rect::new(0, 0, 40, 10);
+        let t = tiles(groups(&[0, 0, 0]), area, 2.0);
+        let rects: Vec<Rect> = t.iter().map(|x| x.rect).collect();
+        assert_tiling(&rects, area);
+    }
+
+    #[test]
+    fn cpu_size_text_is_the_real_percent() {
+        let g = Group { name: "a".into(), weight: 1234, memory: 1 << 30, cpu: 12.34, procs: 3, programs: 1, merged: false };
+        let m = Metric::Cpu { scale: 1.0 };
+        assert_eq!(size_text(&g, 30, m), "12.3% \u{d7}3");
+        assert_eq!(size_text(&g, 6, m), "12.3%");
+        assert_eq!(size_text(&g, 30, Metric::Cpu { scale: 4.0 }), "49.4% \u{d7}3");
+        assert!(tgk::TextLayer::width_of(&size_text(&g, 3, m)) <= 3);
+        let more = Group { merged: true, procs: 9, ..g };
+        assert_eq!(size_text(&more, 30, m), "12.3%");
     }
 
     fn area_of(r: &Rect) -> u32 {
@@ -365,7 +517,7 @@ mod tests {
         weights
             .iter()
             .enumerate()
-            .map(|(i, w)| Group { name: format!("g{i}"), memory: *w, procs: 1, programs: 1, merged: false })
+            .map(|(i, w)| Group { name: format!("g{i}"), weight: *w, memory: *w, cpu: 0.0, procs: 1, programs: 1, merged: false })
             .collect()
     }
 
@@ -398,7 +550,7 @@ mod tests {
         let t = tiles(many, Rect::new(0, 0, 40, 6), 2.0);
         let (more, shown) = (t.last().unwrap(), t.len() - 1);
         assert_eq!(more.group.name, format!("{} more", 40 - shown));
-        assert!(!size_text(&more.group, 30).contains('\u{d7}'), "a process count next to a program count misleads");
+        assert!(!size_text(&more.group, 30, Metric::Memory).contains('\u{d7}'), "a process count next to a program count misleads");
     }
 
     #[test]
@@ -446,18 +598,20 @@ mod tests {
         ];
         for t in themes {
             for step in 0..=20 {
-                let c = contrast(t.fg, tint(&t, step as f32 / 20.0));
-                assert!(c >= 4.5, "dark={} share {step}/20: {c}", t.dark);
+                for metric in [Metric::Memory, Metric::Cpu { scale: 1.0 }] {
+                    let c = contrast(t.fg, tint(&t, step as f32 / 20.0, metric));
+                    assert!(c >= 4.5, "dark={} share {step}/20 {metric:?}: {c}", t.dark);
+                }
             }
         }
     }
 
     #[test]
     fn size_text_drops_detail_before_cutting() {
-        let g = Group { name: "a".into(), memory: 411 << 20, procs: 12, programs: 1, merged: false };
-        assert_eq!(size_text(&g, 30), "411 MiB \u{d7}12");
-        assert_eq!(size_text(&g, 9), "411 MiB");
-        assert!(tgk::TextLayer::width_of(&size_text(&g, 5)) <= 5);
+        let g = Group { name: "a".into(), weight: 411 << 20, memory: 411 << 20, cpu: 0.0, procs: 12, programs: 1, merged: false };
+        assert_eq!(size_text(&g, 30, Metric::Memory), "411 MiB \u{d7}12");
+        assert_eq!(size_text(&g, 9, Metric::Memory), "411 MiB");
+        assert!(tgk::TextLayer::width_of(&size_text(&g, 5, Metric::Memory)) <= 5);
     }
 
     #[test]

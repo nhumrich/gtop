@@ -114,7 +114,7 @@ pub struct State {
     pub pane: Option<Pane>,
     /// Show processes as a parent and child tree.
     pub tree: bool,
-    /// Show the processes as a memory treemap, one box per program.
+    /// Show the processes as a treemap, one box per program.
     pub boxes: bool,
     /// The card is big enough for boxes. Set from the same size check the drawing uses.
     boxes_room: bool,
@@ -409,6 +409,7 @@ impl State {
     }
 
     /// Keys that act on a process or the list do nothing while boxes show, because no row is on screen.
+    /// `c`, `C` and `m` still work: the sort picks what the boxes show.
     fn acts_on_rows(input: &Input) -> bool {
         matches!(
             input,
@@ -423,7 +424,7 @@ impl State {
                 | Input::End
                 | Input::Wheel(_)
                 | Input::Click(_)
-                | Input::Char('j' | 'k' | 'c' | 'C' | 'm' | 'p' | 'n' | 'x' | 'X' | '[' | ']')
+                | Input::Char('j' | 'k' | 'p' | 'n' | 'x' | 'X' | '[' | ']')
         )
     }
 
@@ -1146,9 +1147,6 @@ mod tests {
             Input::End,
             Input::Left,
             Input::Right,
-            Input::Char('c'),
-            Input::Char('C'),
-            Input::Char('m'),
             Input::Char('p'),
             Input::Char('n'),
             Input::Char('['),
@@ -1161,6 +1159,19 @@ mod tests {
         }
         assert_eq!((st.sort, st.desc, st.selected, st.pane.is_none()), (sort, desc, sel, true));
         assert!(st.boxes_shown());
+    }
+
+    #[test]
+    fn c_and_m_pick_the_size_of_the_boxes() {
+        let s = five();
+        let mut st = boxed();
+        assert_eq!(st.sort, SortKey::Mem);
+        st.update(Input::Char('c'), &s);
+        assert!(st.boxes_shown() && st.sort == SortKey::Cpu && st.cpu_lazy);
+        st.update(Input::Char('C'), &s);
+        assert!(st.boxes_shown() && st.sort == SortKey::Cpu && !st.cpu_lazy);
+        st.update(Input::Char('m'), &s);
+        assert!(st.boxes_shown() && st.sort == SortKey::Mem);
     }
 
     #[test]
