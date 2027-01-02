@@ -280,12 +280,10 @@ fn stacked_view(cv: &mut Canvas, c: Rect, cpu: &crate::sample::Cpu, programs: &p
         let (mx, my) = cv.px(col, row);
         cv.fill_rrect(mx + cv.cw * 0.1, my + cv.ch * 0.3, cv.cw * 0.8, cv.ch * 0.4, 2.0 * cv.s, e.color, 1.0);
         let pct = e.value.map(format::percent).unwrap_or_default();
-        let pct_w = if pct.is_empty() { 0 } else { 4 };
-        let name_room = cell_w.saturating_sub(2 + pct_w + 1);
-        cv.put_fit(col + 2, row, name_room, &e.name, cv.style(t.fg));
-        if !pct.is_empty() {
-            cv.put_right(col + cell_w.saturating_sub(1), row, 4, &pct, cv.style(t.dim));
-        }
+        let pct_w = if pct.is_empty() { 0 } else { 5 };
+        let name = tgk::TextLayer::truncate(&format::clean(&e.name), cell_w.saturating_sub(3 + pct_w));
+        cv.put(col + 2, row, &name, cv.style(t.fg));
+        cv.put(col + 3 + tgk::TextLayer::width_of(&name), row, &pct, cv.style(t.dim));
     }
     true
 }

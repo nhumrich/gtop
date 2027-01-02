@@ -559,6 +559,16 @@ mod tests {
     }
 
     #[test]
+    fn stacked_legend_puts_each_percent_next_to_its_name() {
+        let (snap, state) = demo::stacked_state();
+        let scene = render(&snap, &state, (192, 54), (10, 20), &Theme::new(None, None));
+        let other = scene.text.iter().find(|r| r.text == "other").expect("other");
+        let row: Vec<_> = scene.text.iter().filter(|r| r.row == other.row).collect();
+        let pct = row.iter().find(|r| r.col == other.col + other.width() + 1).expect("text after the name");
+        assert!(pct.text.ends_with('%'), "{:?}", pct.text);
+    }
+
+    #[test]
     fn stacked_view_replaces_the_core_bars_and_the_default_view_is_unchanged() {
         let (snap, state) = demo::stacked_state();
         let theme = Theme::new(None, None);

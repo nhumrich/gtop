@@ -59,7 +59,7 @@ Or build it from source:
 | [ ] | In the tree: fold or unfold the selected branch. `[` on a process with no children folds its parent. |
 | b | Switch between the list and the boxes: one box per program. The size is the CPU of all its processes when the sort is CPU, and the memory for every other sort. |
 | h | Switch the CPU card between the graph and a heatmap: one row per core, newest at the right |
-| s | Switch the CPU card between the graph and a stacked graph of CPU by program. The five programs with the most CPU in the shown time get a band each; the rest are "other". The top of the stack is the total CPU. A legend with the current percent of each band replaces the core bars. A grey band "not recorded" shows time from before otop started. Only one CPU view is active at a time |
+| s | Switch the CPU card between the graph and a stacked graph: the five programs with the most CPU, and "other" for the rest. Time from before otop started shows as "not recorded". |
 | i | Show process CPU as a share of the whole machine or of one core (can pass 100) |
 | / | Filter. Enter keeps the filter. Esc clears it. |
 | x | Send TERM to the selected process (asks first) |
